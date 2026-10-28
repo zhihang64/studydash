@@ -622,6 +622,41 @@ def test_parse_work_detail_reads_score(provider):
     assert info["due"] is None
 
 
+#: 中转页 ``mtaskmsgspecial`` 的内联脚本片段（2026-10 实测形态）。列表页给的就是
+#: 这种页：只有标题/时间/「继续答题」按钮，点按钮才走 ``jump()``。
+WORK_INTERMEDIATE = """<!doctype html><html><script>
+    _HOST_ = "//mooc1.chaoxing.com";
+    _CP_ = "/mooc-ans";
+</script><head><title>作业</title></head><body>
+<div class="startBtn"><input onclick="jump()" type="button" value="继续答题" ></div>
+<script>
+    function jump(){
+        var url = location.origin + _CP_ + '/work/phone/doHomeWork?courseId=266688496&workId=56258341&cpi=406429824&workAnswerId=55717152&classId=153613588&oldWorkId=&mooc=1&msgId=0&source=0&checkIntegrity=true&enc=a9ea67ad6b9e28bf920452cb903c6653' + '&' + 'ios_focus_problem=x';
+        processOpenUrl(url, "", 1);
+    }
+</script></body></html>"""
+
+
+def test_answer_url_extracts_real_homework_page():
+    """列表给的 url 是中转页；要能算出真正答题页 ``doHomeWork``。
+
+    回归背景：看板把中转页直接交给用户点，用户看到的就是一个只有「继续答题」
+    按钮、点不动（或空壳）的页面。修复方式是把 ``jump()`` 拼出的地址取出来。
+    """
+    url = ChaoxingProvider._answer_url(WORK_INTERMEDIATE)
+    assert url.startswith("https://mooc1.chaoxing.com/mooc-ans/work/phone/doHomeWork?")
+    assert "workAnswerId=55717152" in url
+    assert "enc=a9ea67ad6b9e28bf920452cb903c6653" in url
+    # 不要带上 jump() 里额外拼的 iOS 参数
+    assert "ios_focus_problem" not in url
+
+
+def test_answer_url_returns_empty_when_no_jump_script():
+    """页面里没有 ``jump()`` 时返回空串，交给调用方回退成原地址，不抛错。"""
+    assert ChaoxingProvider._answer_url("<html><body>没有按钮</body></html>") == ""
+
+
+
 def test_remaining_hours_variants():
     assert _remaining_hours("剩余995小时51分钟") == pytest.approx(995 + 51 / 60)
     assert _remaining_hours("剩余45分钟") == pytest.approx(0.75)

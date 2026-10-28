@@ -239,6 +239,12 @@ RE_WORK_DUE_ARIA = re.compile(
 RE_WORK_SCORE = re.compile(
     r"class=[\"'][^\"']*\bNumber\b[^\"']*[\"'][^>]*>\s*(\d+(?:\.\d+)?)\s*(?:<|分)", re.I
 )
+#: 中转页 ``jump()`` 里的真实答题路径：``'/work/phone/doHomeWork?courseId=...'``
+RE_WORK_ANSWER_PATH = re.compile(
+    r"['\"](/work/phone/doHomeWork\?[^'\"]*)['\"]"
+)
+#: 页头脚本里的路由前缀：``_CP_ = "/mooc-ans";``
+RE_CP_CONST = re.compile(r"_CP_\s*=\s*[\"']([^\"']+)[\"']")
 
 #: 列表里的状态文案 -> (模型 status, 是否已完成)。
 #: ``已完成``／``待批阅`` 都算完成（一个已出分、一个等老师批），
@@ -968,12 +974,16 @@ class ChaoxingProvider(Provider):
         for item, course, status, finished in pending:
             due: datetime | None = None
             score: float | None = None
+            answer_url = item["url"]
 
             if not finished:
                 if item["id"] in detail_by_id:
                     detail = detail_by_id[item["id"]]
                     due = detail["due"]
                     score = detail["score"]
+                    answer_url = detail.get("answer_url") or item["url"]
+                else:
+                    answer_url = item["url"]
                 if due is not None:
                     # 详情页的截止时间没写年份（``11-30 10:04``）。用列表里的
                     # 「剩余 X 小时」当锚点挑年份，跨年（12 月看到 1 月）也不会
@@ -981,6 +991,8 @@ class ChaoxingProvider(Provider):
                     due = _align_deadline_year(due, item["remaining_hours"])
                 elif item["remaining_hours"] is not None:
                     due = now() + timedelta(hours=item["remaining_hours"])
+            else:
+                answer_url = item["url"]
 
             if score is not None and status == "submitted":
                 status = "graded"
@@ -1000,7 +1012,7 @@ class ChaoxingProvider(Provider):
                     status=status,
                     due=due,
                     score=score,
-                    url=item["url"],
+                    url=answer_url,
                     detail=detail,
                     platform_name=self.meta.name,
                 )
@@ -1066,14 +1078,43 @@ class ChaoxingProvider(Provider):
         return items
 
     def _work_detail(self, url: str) -> dict[str, Any]:
-        """读一条作业的详情页，取绝对截止时间与分数；失败就当没读到。"""
+        """读一条作业的详情页，取绝对截止时间、分数，以及**真正能答题的地址**。
+
+        列表页给的 ``url`` 是手机版中转页 ``android/mtaskmsgspecial?...``：它只有
+        标题/时间/「继续答题」按钮，点按钮走的是页内 ``jump()`` 拼出来的
+        ``work/phone/doHomeWork?...&workAnswerId=...&cpi=...&enc=...``。直接给用户
+        中转页，用户点开看到的就是那个只有按钮的空壳（本 bug 的现象），所以这里
+        顺手把中转页解析一遍，把 ``doHomeWork`` 地址算出来放进 ``answer_url``。
+
+        失败就当没读到任何东西，``answer_url`` 回退成原 ``url``。
+        """
+        empty = {"due": None, "score": None, "answer_url": url}
         if not url:
-            return {"due": None, "score": None}
+            return empty
         # ``get_text`` 已经把 HttpError 吞成空串并写进日志，这里只判断有没有内容。
         html = self._client().get_text(url, note="作业详情")
         if not html:
-            return {"due": None, "score": None}
-        return self._parse_work_detail(html)
+            return empty
+        detail = self._parse_work_detail(html)
+        detail["answer_url"] = self._answer_url(html) or url
+        return detail
+
+    @staticmethod
+    def _answer_url(html: str) -> str:
+        """从中转页 HTML 里算出真正的答题页地址（``work/phone/doHomeWork``）。
+
+        依赖中转页内联的 ``function jump(){ var url = location.origin + _CP_ +
+        '/work/phone/doHomeWork?...'; ... }``。``_CP_`` 的值在页头
+        ``<script>_CP_ = "/mooc-ans";</script>`` 里。拿不到就返回空串，由调用方回退。
+        """
+        match = RE_WORK_ANSWER_PATH.search(html)
+        if not match:
+            return ""
+        path = match.group(1)  # 形如 /work/phone/doHomeWork?courseId=...&enc=...
+        host = "https://mooc1.chaoxing.com"
+        prefix_match = RE_CP_CONST.search(html)
+        prefix = prefix_match.group(1) if prefix_match else "/mooc-ans"
+        return host + prefix + path
 
     @staticmethod
     def _parse_work_detail(html: str) -> dict[str, Any]:
