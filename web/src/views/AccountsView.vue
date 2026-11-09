@@ -11,6 +11,7 @@ import { RouterLink } from 'vue-router'
 import EmptyState from '@/components/EmptyState.vue'
 import LoginPanel from '@/components/LoginPanel.vue'
 import NoteBanner from '@/components/NoteBanner.vue'
+import PageSkeleton from '@/components/PageSkeleton.vue'
 import PlatformChip from '@/components/PlatformChip.vue'
 import { toast } from '@/composables/useToast'
 import { useAccountsStore } from '@/stores/accounts'
@@ -113,7 +114,7 @@ onMounted(() => {
       <div class="row">
         <RouterLink class="btn btn--ghost btn--sm" to="/">回到总览</RouterLink>
         <button type="button" class="btn btn--primary" :disabled="fetching || !accounts.enabled.length" @click="fetchAll">
-          {{ fetching ? '正在抓取…' : '抓取全部账号' }}
+          {{ fetching ? '正在同步…' : '同步全部账号' }}
         </button>
       </div>
     </header>
@@ -122,7 +123,7 @@ onMounted(() => {
       v-if="dash.isDemo"
       tone="warn"
       title="当前看板显示的是演示数据"
-      body="演示数据来自内置样例，和你的账号无关。绑好账号后点一次「抓取全部账号」就会换成真实数据。"
+      body="演示数据来自内置样例，和你的账号无关。绑好账号后点一次「同步全部账号」就会换成真实数据。"
     />
 
     <LoginPanel ref="loginPanel" />
@@ -133,7 +134,7 @@ onMounted(() => {
       <header class="card__head bound__head">
         <h2 id="bound-title" class="card__title">
           已绑定
-          <span class="card__hint">停用后抓取会跳过它，但配置留着</span>
+          <span class="card__hint">停用后同步会跳过它，但配置留着</span>
         </h2>
         <button type="button" class="btn btn--ghost btn--sm" @click="showAddForm = !showAddForm">
           {{ showAddForm ? '收起' : '手动新建空账号' }}
@@ -157,8 +158,15 @@ onMounted(() => {
         <button type="button" class="btn" :disabled="!addingPlatform" @click="addManual">添加</button>
       </div>
 
+      <PageSkeleton
+        v-if="accounts.loading && !accounts.items.length"
+        :kpis="0"
+        :rows="2"
+        label="正在读取已绑定的账号"
+      />
+
       <EmptyState
-        v-if="!accounts.items.length && !accounts.loading"
+        v-else-if="!accounts.items.length"
         compact
         icon="⚿"
         title="还没有绑定任何账号"
@@ -190,7 +198,7 @@ onMounted(() => {
               <td>
                 <span v-if="!account.ok" class="pill pill--danger">取数失败</span>
                 <span v-else-if="account.fetched_at" class="pill pill--ok">正常</span>
-                <span v-else class="pill pill--neutral">未抓取</span>
+                <span v-else class="pill pill--neutral">未同步</span>
                 <p v-if="account.message" class="status-msg faint">{{ account.message }}</p>
                 <p v-if="account.fetched_at" class="status-msg faint">
                   上次 {{ formatAgo(account.fetched_at) }}

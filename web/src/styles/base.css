@@ -193,7 +193,9 @@ hr {
   transition:
     background var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease);
 }
 
 .btn:hover:not(:disabled) {
@@ -204,6 +206,11 @@ hr {
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+/* 按下去要有回应：不移一下，用户只能靠「点了没反应」判断点到了。 */
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 .btn--primary {
@@ -445,6 +452,149 @@ hr {
 
 .spacer {
   flex: 1 1 auto;
+}
+
+/* ---------- 骨架屏 ----------
+ * 数据还没回来时占住位置，内容到位后原地替换。比「白屏 → 整页突然出现」稳，
+ * 也不会像转圈那样把人的注意力钉在一个地方。
+ */
+.skeleton {
+  border-radius: var(--r-sm);
+  background: linear-gradient(
+    100deg,
+    var(--surface-3) 30%,
+    var(--surface-2) 45%,
+    var(--surface-3) 60%
+  );
+  background-size: 300% 100%;
+  animation: skeleton-sweep 1.4s var(--ease) infinite;
+}
+
+.skeleton--text {
+  height: 0.85rem;
+}
+
+.skeleton--title {
+  height: 1.35rem;
+}
+
+.skeleton--block {
+  border-radius: var(--r-md);
+}
+
+@keyframes skeleton-sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
+/* ---------- 入场 ----------
+ * 只对「刚出现的内容」用，延迟由 :nth-child 给一点错落感，最多 8 个之后不再等。
+ */
+.reveal {
+  animation: reveal-in var(--dur-enter) var(--ease-out) both;
+}
+
+.reveal:nth-child(2) {
+  animation-delay: 30ms;
+}
+.reveal:nth-child(3) {
+  animation-delay: 60ms;
+}
+.reveal:nth-child(4) {
+  animation-delay: 90ms;
+}
+.reveal:nth-child(5) {
+  animation-delay: 120ms;
+}
+.reveal:nth-child(6) {
+  animation-delay: 150ms;
+}
+.reveal:nth-child(n + 7) {
+  animation-delay: 180ms;
+}
+
+@keyframes reveal-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.4rem);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- 长列表 ----------
+ * 屏幕外的卡片跳过渲染。课程页几十张卡同时画的时候，滚动卡顿主要来自这里 ——
+ * 不是 JS 慢，是浏览器在画看不见的东西。
+ */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 11rem;
+}
+
+/* ---------- 折叠区 ---------- */
+/* 把「只有出问题才需要动」的参数收起来：小白看不见，老手点得开。 */
+.adv {
+  margin-top: 0.75rem;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 0.75rem;
+}
+
+.adv__head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  cursor: pointer;
+  padding: 0.35rem 0.5rem;
+  margin: -0.35rem -0.5rem;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-muted);
+  list-style: none;
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.adv__head::-webkit-details-marker {
+  display: none;
+}
+
+.adv__head::before {
+  content: '▸';
+  display: inline-block;
+  font-size: 0.8em;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.adv[open] > .adv__head::before {
+  transform: rotate(90deg);
+}
+
+.adv__head:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.adv__hint {
+  font-weight: 400;
+  color: var(--text-faint);
+}
+
+.adv[open] > .adv__head {
+  margin-bottom: 0.75rem;
+}
+
+/* 展开时内容淡入，避免一下子「跳」出一大块。 */
+.adv[open] > .form {
+  animation: reveal-in var(--dur-enter) var(--ease-out) both;
 }
 
 /* ---------- 动效偏好 ---------- */

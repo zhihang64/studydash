@@ -127,11 +127,34 @@ export interface TikuSettings {
   cover_rate: number
 }
 
+/** 大模型答题（OpenAI 兼容接口）。填到 `…/v1` 就行，别填整条 chat/completions。 */
+export interface LLMSettings {
+  base_url: string
+  /** 读回来是打码的（「已配置 …abcd」）；写的时候填新 key，原样回传表示不改。 */
+  api_key: string
+  key_set: boolean
+  model: string
+  /** 模型自报把握低于这个值就不填这题。 */
+  min_confidence: number
+  timeout: number
+  /** base_url 填了就算启用。 */
+  enabled: boolean
+}
+
+export interface LLMTestResult {
+  ok: boolean
+  /** 成功时是「连上了，模型说…」，失败时是给人看的失败原因。 */
+  message: string
+  elapsed_ms: number
+  model: string
+}
+
 export interface SettingsView {
   config_path: string
   home: string
   http: HttpSettings
   tiku: TikuSettings
+  llm: LLMSettings
   ui: { theme: 'auto' | 'light' | 'dark'; alert_days: number }
   keep_raw: boolean
 }
@@ -139,6 +162,7 @@ export interface SettingsView {
 export interface SettingsPatch {
   http?: Partial<HttpSettings>
   tiku?: Partial<Pick<TikuSettings, 'token' | 'api' | 'cover_rate'>>
+  llm?: Partial<Pick<LLMSettings, 'base_url' | 'api_key' | 'model' | 'min_confidence' | 'timeout'>>
   ui?: { theme?: 'auto' | 'light' | 'dark'; alert_days?: number }
   keep_raw?: boolean
 }

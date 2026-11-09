@@ -97,11 +97,20 @@
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
     "Liberation Mono", "Courier New", monospace;
 
-  /* ---------- 动效 ---------- */
+  /* ---------- 动效 ----------
+   * --ease      通用（进出对称）
+   * --ease-out  只减速，收尾柔和 —— 内容出现、抽屉滑入都用它，才不硬
+   * --ease-in   只加速，用来做「离场」
+   * --ease-spring 轻微过冲，点按钮、开面板时给一点手感
+   */
   --ease: cubic-bezier(0.2, 0.6, 0.3, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --dur-fast: 120ms;
   --dur-base: 180ms;
   --dur-slow: 280ms;
+  --dur-enter: 240ms;
 
   /* ---------- 布局 ---------- */
   --sidebar-w: 15rem;

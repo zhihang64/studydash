@@ -10,6 +10,7 @@ import { RouterLink } from 'vue-router'
 
 import AssignmentItem from '@/components/AssignmentItem.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import PageSkeleton from '@/components/PageSkeleton.vue'
 import { useCatalogStore } from '@/stores/catalog'
 import { useDashboardStore } from '@/stores/dashboard'
 
@@ -84,13 +85,20 @@ onMounted(() => {
       </button>
     </div>
 
+    <PageSkeleton
+      v-if="dash.loading && !dash.hasData"
+      :kpis="0"
+      :rows="4"
+      label="正在整理待办"
+    />
+
     <EmptyState
-      v-if="!total"
+      v-else-if="!total"
       icon="◷"
       title="这个范围里没有待办"
-      body="可能还没抓过数据，或者这个平台确实没有未完成的任务点与作业。"
+      body="可能还没同步过数据，或者这个平台确实没有未完成的任务点与作业。"
     >
-      <RouterLink class="btn btn--primary" to="/">回到总览抓取一次</RouterLink>
+      <RouterLink class="btn btn--primary" to="/">回到总览同步一次</RouterLink>
     </EmptyState>
 
     <section

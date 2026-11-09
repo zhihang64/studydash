@@ -226,7 +226,7 @@ export const useTasksStore = defineStore('tasks', () => {
     login_cookie: 'Cookie 登录',
     login_browser: '读取浏览器会话',
     login_live: '浏览器登录',
-    fetch: '抓取学业数据',
+    fetch: '同步学业数据',
     probe: '接口探测',
     writeback: '任务点上报',
     quiz: '章节测验答题',

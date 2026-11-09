@@ -115,7 +115,8 @@ const barStyle = computed(() => {
   height: 100%;
   border-radius: inherit;
   background: var(--accent);
-  transition: width var(--dur-slow) var(--ease);
+  /* 宽度变化用 ease-out 收尾，进度涨上去时不会在末端「顿」一下 */
+  transition: width var(--dur-slow) var(--ease-out);
 }
 
 .bar__missing {

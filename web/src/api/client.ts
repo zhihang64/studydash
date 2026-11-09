@@ -17,6 +17,7 @@ import type {
   DemoSelfSummary,
   ErrorCode,
   HealthInfo,
+  LLMTestResult,
   PayloadMetaView,
   PayloadView,
   PlatformMeta,
@@ -123,7 +124,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     })
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError' && timeoutMs > 0 && !signal?.aborted) {
-      throw new ApiError('internal', '请求超时了。后端可能正在做很慢的事（比如抓取），稍等一下再试。')
+      throw new ApiError('internal', '请求超时了。后端可能正在做很慢的事（比如同步），稍等一下再试。')
     }
     throw new ApiError('internal', '连不上本机的后端服务。是不是把 studydash 关掉了？')
   } finally {
@@ -203,6 +204,9 @@ export const api = {
   settings: () => request<SettingsView>('/settings'),
   patchSettings: (patch: SettingsPatch) =>
     request<SettingsView>('/settings', { method: 'PATCH', body: patch }),
+
+  testLlm: (payload: { base_url?: string; api_key?: string; model?: string }) =>
+    request<LLMTestResult>('/settings/llm/test', { method: 'POST', body: payload }),
 
   accounts: () => request<{ accounts: AccountView[] }>('/accounts'),
   createAccount: (payload: { platform: string; label?: string; enabled?: boolean }) =>

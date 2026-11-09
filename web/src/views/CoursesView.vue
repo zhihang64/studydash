@@ -10,6 +10,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 
 import CourseCard from '@/components/CourseCard.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import PageSkeleton from '@/components/PageSkeleton.vue'
 import { toast } from '@/composables/useToast'
 import type { CourseView } from '@/api/types'
 import { useCatalogStore } from '@/stores/catalog'
@@ -47,9 +48,9 @@ const emptyTitle = computed(() => {
 })
 
 const emptyBody = computed(() => {
-  if (inDetail.value) return '它可能已经被移除，或者这次抓取没取到。'
+  if (inDetail.value) return '它可能已经被移除，或者这次同步没取到。'
   if (filtering.value) return '换个关键词，或者清掉筛选条件。'
-  return '先绑定账号并抓取一次。'
+  return '先绑定账号并同步一次。'
 })
 
 function closeDetail(): void {
@@ -149,7 +150,20 @@ onMounted(() => {
       </div>
     </div>
 
-    <EmptyState v-if="!list.length" icon="▤" :title="emptyTitle" :body="emptyBody">
+    <PageSkeleton
+      v-if="dash.loading && !dash.hasData && !inDetail"
+      :kpis="0"
+      :rows="6"
+      grid
+      label="正在同步课程"
+    />
+
+    <EmptyState
+      v-else-if="!list.length"
+      icon="▤"
+      :title="emptyTitle"
+      :body="emptyBody"
+    >
       <RouterLink v-if="!filtering && !inDetail" class="btn btn--primary" to="/accounts">
         绑定账号
       </RouterLink>
@@ -163,6 +177,7 @@ onMounted(() => {
       <CourseCard
         v-for="course in list"
         :key="course.key || course.platform + ':' + course.id"
+        class="reveal cv-auto"
         :course="course"
         :busy="dash.hiding === course.key"
         @hide="hide"

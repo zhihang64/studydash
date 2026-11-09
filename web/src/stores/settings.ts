@@ -7,7 +7,14 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import { api } from '@/api/client'
-import type { CheckItem, HttpSettings, SettingsPatch, SettingsView, TikuSettings } from '@/api/types'
+import type {
+  CheckItem,
+  HttpSettings,
+  LLMSettings,
+  SettingsPatch,
+  SettingsView,
+  TikuSettings,
+} from '@/api/types'
 import { setThemeFromServer } from '@/composables/useTheme'
 
 const DEFAULT_HTTP: HttpSettings = {
@@ -25,6 +32,16 @@ const DEFAULT_TIKU: TikuSettings = {
   cover_rate: 0.8,
 }
 
+const DEFAULT_LLM: LLMSettings = {
+  base_url: '',
+  api_key: '',
+  key_set: false,
+  model: 'deepseek-chat',
+  min_confidence: 0.6,
+  timeout: 60,
+  enabled: false,
+}
+
 export const useSettingsStore = defineStore('settings', () => {
   const view = ref<SettingsView | null>(null)
   const checks = ref<CheckItem[]>([])
@@ -35,6 +52,8 @@ export const useSettingsStore = defineStore('settings', () => {
 
   const http = computed<HttpSettings>(() => view.value?.http ?? DEFAULT_HTTP)
   const tiku = computed<TikuSettings>(() => view.value?.tiku ?? DEFAULT_TIKU)
+  /** 大模型答题：配置在就优先用它，题库退成备用。 */
+  const llm = computed<LLMSettings>(() => view.value?.llm ?? DEFAULT_LLM)
   const configPath = computed(() => view.value?.config_path ?? '')
   const home = computed(() => view.value?.home ?? '')
   const alertDays = computed(() => view.value?.ui?.alert_days ?? 3)
@@ -110,6 +129,7 @@ export const useSettingsStore = defineStore('settings', () => {
     error,
     http,
     tiku,
+    llm,
     configPath,
     home,
     alertDays,

@@ -17,7 +17,7 @@ export const NAV: NavItem[] = [
   { path: '/timeline', title: '待办', hint: '按截止时间排好', icon: '◷' },
   { path: '/courses', title: '课程', hint: '逐门课程与作业明细', icon: '▤' },
   { path: '/accounts', title: '账号', hint: '登录、绑定、管理', icon: '⚿' },
-  { path: '/settings', title: '设置', hint: '抓取参数与环境自检', icon: '⚙' },
+  { path: '/settings', title: '设置', hint: '参数与自检', icon: '⚙' },
 ]
 
 const routes: RouteRecordRaw[] = [

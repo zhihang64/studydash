@@ -13,6 +13,8 @@ import AssignmentItem from '@/components/AssignmentItem.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import KpiCard from '@/components/KpiCard.vue'
 import NoteBanner from '@/components/NoteBanner.vue'
+import OnboardingCard from '@/components/OnboardingCard.vue'
+import PageSkeleton from '@/components/PageSkeleton.vue'
 import PlatformChip from '@/components/PlatformChip.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import WritebackPanel from '@/components/WritebackPanel.vue'
@@ -74,7 +76,7 @@ const canFetch = computed(() => accounts.enabled.length > 0)
 const modeLabel = computed(() => {
   if (dash.mode === 'demo') return '演示数据'
   if (dash.mode === 'import') return '导入数据'
-  if (dash.mode === 'live') return '实时抓取'
+  if (dash.mode === 'live') return '实时同步'
   return dash.mode || ''
 })
 
@@ -85,7 +87,7 @@ const generatedText = computed(() => {
 
 async function fetchNow(): Promise<void> {
   if (!canFetch.value) {
-    toast.warn('还没有可用的账号', '先去「账号」页扫码登录一个，再回来抓取。')
+    toast.warn('还没有可用的账号', '先去「账号」页扫码登录一个，再回来同步。')
     return
   }
   await tasks.start('fetch', {})
@@ -129,7 +131,7 @@ defineExpose({ fetchNow })
         <h1>总览</h1>
         <p class="muted">
           <template v-if="generatedText">数据刷新于 {{ generatedText }}</template>
-          <template v-else>还没有数据。绑定账号后抓取一次。</template>
+          <template v-else>还没有数据。绑定账号后同步一次。</template>
         </p>
       </div>
 
@@ -152,12 +154,15 @@ defineExpose({ fetchNow })
           :disabled="fetching || !canFetch"
           @click="fetchNow"
         >
-          {{ fetching ? '正在抓取…' : '抓取数据' }}
+          {{ fetching ? '正在同步…' : '同步课程' }}
         </button>
       </div>
     </header>
 
     <WritebackPanel :open="writebackOpen" @close="writebackOpen = false" />
+
+    <!-- 新用户引导：状态驱动，全做完了自己消失 -->
+    <OnboardingCard />
 
     <!-- 警告 -->
     <NoteBanner
@@ -177,12 +182,20 @@ defineExpose({ fetchNow })
       fix="会话可能过期了，去账号页重新登录。"
     />
 
+    <!-- 加载中：先把版面撑住，别让页面先空着再突然冒出一整屏 -->
+    <PageSkeleton
+      v-if="dash.loading && !dash.hasData"
+      :kpis="6"
+      :rows="2"
+      label="正在同步课程数据"
+    />
+
     <!-- 空状态 -->
     <EmptyState
-      v-if="!dash.hasData && !dash.loading"
+      v-else-if="!dash.hasData"
       icon="◎"
       title="还没有采集到任何课程"
-      body="先绑定你的学习账号，再点右上角的「抓取数据」。"
+      body="先绑定你的学习账号，再点右上角的「同步课程」。"
     >
       <RouterLink class="btn btn--primary" to="/accounts">绑定账号</RouterLink>
     </EmptyState>
@@ -190,19 +203,19 @@ defineExpose({ fetchNow })
     <template v-else>
       <!-- KPI -->
       <section class="kpis" aria-label="总体指标">
-        <KpiCard label="课程数" :value="overview?.courses ?? 0" unit="门" tone="accent"
+        <KpiCard class="reveal" label="课程数" :value="overview?.courses ?? 0" unit="门" tone="accent"
           :hint="`覆盖 ${overview?.platforms ?? 0} 个平台`" />
-        <KpiCard label="涉及平台" :value="overview?.platforms ?? 0" unit="个" tone="info"
+        <KpiCard class="reveal" label="涉及平台" :value="overview?.platforms ?? 0" unit="个" tone="info"
           :hint="`${dash.platformCards.length} 个数据源有内容`" />
-        <KpiCard label="平均进度" :value="avgText.text" tone="ok" :hint="avgText.hint"
+        <KpiCard class="reveal" label="平均进度" :value="avgText.text" tone="ok" :hint="avgText.hint"
           :badge="overview?.done ? `已完成 ${overview.done} 项` : ''" />
-        <KpiCard label="待办" :value="overview?.pending ?? 0" unit="项" tone="neutral"
+        <KpiCard class="reveal" label="待办" :value="overview?.pending ?? 0" unit="项" tone="neutral"
           :hint="`共 ${dash.timeline.length} 项任务点与作业`" />
-        <KpiCard label="已逾期" :value="overview?.overdue ?? 0" unit="项"
+        <KpiCard class="reveal" label="已逾期" :value="overview?.overdue ?? 0" unit="项"
           :tone="(overview?.overdue ?? 0) > 0 ? 'danger' : 'neutral'"
           :hint="(overview?.overdue ?? 0) > 0 ? '请尽快到课程页面确认能否补交' : '没有逾期项'"
           :badge="overview?.due_soon ? `${overview.due_soon} 项在 ${overview.alert_days ?? 3} 天内到期` : ''" />
-        <KpiCard label="已完成" :value="overview?.done ?? 0" unit="项" tone="ok"
+        <KpiCard class="reveal" label="已完成" :value="overview?.done ?? 0" unit="项" tone="ok"
           :hint="`已提交或已评分`" />
       </section>
 
@@ -270,7 +283,7 @@ defineExpose({ fetchNow })
           compact
           icon="✓"
           title="没有逾期，也没有快到期的东西"
-          body="这段时间是安全的。有新作业的话，抓取一次就会出现在这里。"
+          body="这段时间是安全的。有新作业的话，同步一次就会出现在这里。"
         />
 
         <ul v-else class="urgent">

@@ -378,7 +378,7 @@ const emptyPartHint = computed(() => {
           :title="
             quizOpen
               ? '再点一下就真的把答案交上去'
-              : `把「${course.name}」里的章节测验做一遍（题库答不全时只保存不交卷）`
+              : `把「${course.name}」里的章节测验做一遍（答不全时只保存不交卷）`
           "
           @click="startQuiz"
         >

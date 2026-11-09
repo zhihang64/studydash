@@ -93,7 +93,7 @@ function levelClass(level: string): string {
 
       <div class="drawer__body">
         <p v-if="!tasks.records.length" class="faint drawer__empty">
-          还没有任务。去「账号」页登录，或抓取一次数据。
+          还没有任务。去「账号」页登录，或同步一次数据。
         </p>
 
         <article v-for="record in tasks.records" :key="record.task.id" class="task card">

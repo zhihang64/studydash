@@ -236,7 +236,7 @@ defineExpose({ submit })
     <header class="card__head">
       <div>
         <h2 id="login-title" class="card__title">绑定账号</h2>
-        <p class="card__hint">登录后自动抓取课程与作业，并直接带你回到看板。</p>
+        <p class="card__hint">登录后自动同步课程与作业，并直接带你回到看板。</p>
       </div>
     </header>
 
@@ -437,7 +437,7 @@ defineExpose({ submit })
 
       <div class="form__actions">
         <button type="submit" class="btn btn--primary" :disabled="busy">
-          {{ method === 'qr' ? '生成二维码' : '登录并抓取' }}
+          {{ method === 'qr' ? '生成二维码' : '登录并同步' }}
         </button>
         <button v-if="method === 'password' || method === 'cookie'" type="button" class="btn btn--ghost" @click="reset">
           清空输入

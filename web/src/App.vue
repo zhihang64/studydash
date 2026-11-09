@@ -126,7 +126,7 @@ watch(
 
       <footer class="side__foot">
         <p class="side__note">
-          默认只读：抓取、看板、提醒都不动平台数据。唯一例外是课程页每张超星课程卡右侧的「上报任务点」——点两下确认才会真的写。
+          默认不会改动你在学校的任何数据。唯一例外是课程卡上的「上报任务点」——要点两下确认才会真的提交。
         </p>
         <p class="side__meta mono">v{{ session.version || session.bootVersion || '—' }}</p>
       </footer>
@@ -155,7 +155,9 @@ watch(
 
       <main id="main" class="main">
         <RouterView v-slot="{ Component }">
-          <component :is="Component" />
+          <Transition name="page" mode="out-in">
+            <component :is="Component" :key="route.path" />
+          </Transition>
         </RouterView>
       </main>
     </div>
@@ -295,7 +297,8 @@ watch(
   text-decoration: none;
   transition:
     background var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .nav__item:hover {
@@ -303,9 +306,26 @@ watch(
   color: var(--text);
 }
 
+.nav__item:active {
+  transform: translateY(1px);
+}
+
 .nav__item[aria-current='page'] {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.nav__item[aria-current='page'] .nav__icon {
+  animation: nav-pop var(--dur-slow) var(--ease-spring) both;
+}
+
+@keyframes nav-pop {
+  from {
+    transform: scale(0.7);
+  }
+  to {
+    transform: none;
+  }
 }
 
 .nav__icon {
@@ -377,8 +397,10 @@ watch(
   justify-content: space-between;
   padding: var(--s-4) var(--s-6);
   border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--canvas) 88%, transparent);
-  backdrop-filter: blur(8px);
+  /* 原来这里是半透明 + backdrop-filter: blur(8px)。模糊每一帧都要重算，
+   * 内容一滚就跟着重绘，在 Windows 上是肉眼可见的掉帧。改成实色之后滚动是顺的，
+   * 视觉上几乎看不出差别。 */
+  background: var(--canvas);
 }
 
 .top__title {
@@ -398,6 +420,37 @@ watch(
 
 .main {
   padding: var(--s-6);
+}
+
+/* 换页时新内容轻轻浮上来，而不是「啪」一下整屏替换。离场比入场快，
+ * 这样连续点导航不会觉得在等动画。 */
+.page-enter-active {
+  animation: page-in var(--dur-enter) var(--ease-out) both;
+}
+
+.page-leave-active {
+  animation: page-out 110ms var(--ease-in) both;
+}
+
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes page-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-0.25rem);
+  }
 }
 
 @media (max-width: 900px) {

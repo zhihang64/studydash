@@ -8,6 +8,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 
+import { api } from '@/api/client'
 import NoteBanner from '@/components/NoteBanner.vue'
 import { toast } from '@/composables/useToast'
 import { THEME_LABEL, setTheme, themeChoice, type ThemeChoice } from '@/composables/useTheme'
@@ -29,12 +30,92 @@ const keepRaw = ref(true)
 const tikuToken = ref('')
 const tikuApi = ref('https://tk.enncy.cn/query')
 const tikuCoverRate = ref(0.8)
+// 大模型：key 同样留空表示「不改」
+const llmBase = ref('')
+const llmKey = ref('')
+const llmModel = ref('deepseek-chat')
+const llmConf = ref(0.6)
+
+interface LlmPreset {
+  name: string
+  base: string
+  model: string
+  hint: string
+}
+
+/** 这些都兼容 OpenAI 的 /chat/completions，注册完拿 Key 就能用。 */
+const LLM_PRESETS: LlmPreset[] = [
+  {
+    name: 'DeepSeek',
+    base: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    hint: '便宜、中文好，推荐先用这个',
+  },
+  {
+    name: '通义千问',
+    base: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen-plus',
+    hint: '阿里云百炼',
+  },
+  {
+    name: 'Kimi',
+    base: 'https://api.moonshot.cn/v1',
+    model: 'moonshot-v1-8k',
+    hint: '月之暗面',
+  },
+  {
+    name: '智谱 GLM',
+    base: 'https://open.bigmodel.cn/api/paas/v4',
+    model: 'glm-4-flash',
+    hint: '有免费额度',
+  },
+  {
+    name: '本机 Ollama',
+    base: 'http://127.0.0.1:11434/v1',
+    model: 'qwen2.5:7b',
+    hint: '不用 Key，但要先 ollama pull',
+  },
+]
+
+const llmTesting = ref(false)
+const llmTestMsg = ref('')
+const llmTestOk = ref(false)
+
+/** 拿一道口算题真实打一次接口：填完 key 最想知道的就是「通了没有」。 */
+async function testLlm(): Promise<void> {
+  llmTesting.value = true
+  llmTestMsg.value = ''
+  try {
+    const result = await api.testLlm({
+      base_url: llmBase.value.trim(),
+      ...(llmKey.value.trim() ? { api_key: llmKey.value.trim() } : {}),
+      model: llmModel.value.trim(),
+    })
+    llmTestOk.value = result.ok
+    llmTestMsg.value = result.ok ? `${result.message}（${result.elapsed_ms} 毫秒）` : result.message
+    if (result.ok) toast.ok('大模型连上了', '点保存，之后答题就会用它。')
+    else toast.error('连不上', result.message)
+  } catch (err) {
+    llmTestOk.value = false
+    llmTestMsg.value = err instanceof Error ? err.message : String(err)
+    toast.error('连不上', llmTestMsg.value)
+  } finally {
+    llmTesting.value = false
+  }
+}
+
+function usePreset(preset: LlmPreset): void {
+  llmBase.value = preset.base
+  llmModel.value = preset.model
+  toast.info(`已填好 ${preset.name}`, '还要粘贴你的 API Key，然后点保存。')
+}
 
 const themes: ThemeChoice[] = ['auto', 'light', 'dark']
 
 const dirty = computed(() => {
   const http = settings.http
   const tiku = settings.tiku
+  const llm = settings.llm
   return (
     timeout.value !== http.timeout ||
     delay.value !== http.delay ||
@@ -44,6 +125,10 @@ const dirty = computed(() => {
     tikuToken.value.trim() !== '' ||
     tikuApi.value !== tiku.api ||
     tikuCoverRate.value !== tiku.cover_rate ||
+    llmBase.value !== llm.base_url ||
+    llmModel.value !== llm.model ||
+    llmConf.value !== llm.min_confidence ||
+    llmKey.value.trim() !== '' ||
     alertDays.value !== settings.alertDays ||
     keepRaw.value !== (settings.view?.keep_raw ?? true)
   )
@@ -52,6 +137,7 @@ const dirty = computed(() => {
 function syncFromStore(): void {
   const http = settings.http
   const tiku = settings.tiku
+  const llm = settings.llm
   timeout.value = http.timeout
   delay.value = http.delay
   retries.value = http.retries
@@ -60,6 +146,10 @@ function syncFromStore(): void {
   tikuToken.value = ''
   tikuApi.value = tiku.api
   tikuCoverRate.value = tiku.cover_rate
+  llmBase.value = llm.base_url
+  llmKey.value = ''
+  llmModel.value = llm.model
+  llmConf.value = llm.min_confidence
   alertDays.value = settings.alertDays
   keepRaw.value = settings.view?.keep_raw ?? true
 }
@@ -88,11 +178,19 @@ async function saveAll(): Promise<void> {
       cover_rate: Number(tikuCoverRate.value),
       ...(token ? { token } : {}),
     },
+    // key 留空 = 保持服务端已存的那个，别拿空串把它清掉
+    llm: {
+      base_url: llmBase.value.trim(),
+      model: llmModel.value.trim() || 'deepseek-chat',
+      min_confidence: Number(llmConf.value),
+      ...(llmKey.value.trim() ? { api_key: llmKey.value.trim() } : {}),
+    },
     ui: { theme: themeChoice.value, alert_days: Number(alertDays.value) },
     keep_raw: keepRaw.value,
   })
   if (ok) {
     tikuToken.value = ''
+    llmKey.value = ''
     toast.ok('设置已保存', '下次抓取就会用新的参数。')
   } else toast.error('保存失败', settings.error)
 }
@@ -166,53 +264,63 @@ onMounted(() => {
 
       <div class="form">
         <div class="field">
-          <label class="label" for="set-timeout">请求超时（秒）</label>
-          <input id="set-timeout" v-model.number="timeout" class="input" type="number" min="1" max="120" step="1" />
-          <p class="help">单个请求最多等多久。网络慢就调大，默认 8 秒。</p>
-        </div>
-
-        <div class="field">
-          <label class="label" for="set-delay">请求间隔（秒）</label>
-          <input id="set-delay" v-model.number="delay" class="input" type="number" min="0" max="10" step="0.1" />
-          <p class="help">每次请求之间歇一下。0 表示不限速；抓一个账号建议留 0.4 秒以上。</p>
-        </div>
-
-        <div class="field">
-          <label class="label" for="set-retries">失败重试次数</label>
-          <input id="set-retries" v-model.number="retries" class="input" type="number" min="0" max="6" step="1" />
-          <p class="help">只对超时和服务端错误重试；4xx 一次就放弃，免得白敲。</p>
-        </div>
-
-        <div class="field">
-          <label class="label" for="set-workers">抓取并发数</label>
-          <input
-            id="set-workers"
-            v-model.number="fetchWorkers"
-            class="input"
-            type="number"
-            min="1"
-            max="8"
-            step="1"
-          />
-          <p class="help">
-            同时抓几路。1 是老实排队；调到 4 能快两三倍，代价是请求更密集、更容易被平台限速。
-          </p>
-        </div>
-
-        <div class="field">
-          <label class="label" for="set-alert">提前预警天数</label>
+          <label class="label" for="set-alert">提前几天提醒</label>
           <input id="set-alert" v-model.number="alertDays" class="input" type="number" min="0" max="30" step="1" />
-          <p class="help">距截止还有几天时开始标红。影响时间线的分组和总览的「即将到期」。</p>
-        </div>
-
-        <div class="field field--wide">
-          <label class="label" for="set-ua">User-Agent</label>
-          <input id="set-ua" v-model="userAgent" class="input mono" type="text" spellcheck="false" />
-          <p class="help">
-            留空就用内置的 Chrome UA。改成别的通常只会让平台多一层怀疑，不建议动。
-          </p>
+          <p class="help">作业离截止还有几天时开始标红。默认 3 天。</p>
         </div>
       </div>
+
+      <!-- 这些参数只有在「同步总失败」或「想更快」时才需要动，先收起来。 -->
+      <details class="adv">
+        <summary class="adv__head">
+          高级选项
+          <span class="adv__hint">一般不用动。同步失败或者嫌慢的时候再点开</span>
+        </summary>
+
+        <div class="form">
+          <div class="field">
+            <label class="label" for="set-timeout">请求超时（秒）</label>
+            <input id="set-timeout" v-model.number="timeout" class="input" type="number" min="1" max="120" step="1" />
+            <p class="help">单个请求最多等多久。网络慢就调大，默认 8 秒。</p>
+          </div>
+
+          <div class="field">
+            <label class="label" for="set-delay">请求间隔（秒）</label>
+            <input id="set-delay" v-model.number="delay" class="input" type="number" min="0" max="10" step="0.1" />
+            <p class="help">每次请求之间歇一下。0 表示不限速；同步一个账号建议留 0.4 秒以上。</p>
+          </div>
+
+          <div class="field">
+            <label class="label" for="set-retries">失败重试次数</label>
+            <input id="set-retries" v-model.number="retries" class="input" type="number" min="0" max="6" step="1" />
+            <p class="help">只对超时和服务端错误重试；4xx 一次就放弃，免得白敲。</p>
+          </div>
+
+          <div class="field">
+            <label class="label" for="set-workers">同步并发数</label>
+            <input
+              id="set-workers"
+              v-model.number="fetchWorkers"
+              class="input"
+              type="number"
+              min="1"
+              max="8"
+              step="1"
+            />
+            <p class="help">
+              同时抓几路。1 是老实排队；调到 4 能快两三倍，代价是请求更密集、更容易被平台限速。
+            </p>
+          </div>
+
+          <div class="field field--wide">
+            <label class="label" for="set-ua">User-Agent</label>
+            <input id="set-ua" v-model="userAgent" class="input mono" type="text" spellcheck="false" />
+            <p class="help">
+              留空就用内置的 Chrome UA。改成别的通常只会让平台多一层怀疑，不建议动。
+            </p>
+          </div>
+        </div>
+      </details>
 
       <div class="row actions">
         <button type="button" class="btn btn--primary" :disabled="!dirty || settings.saving" @click="saveAll">
@@ -223,13 +331,129 @@ onMounted(() => {
       </div>
     </section>
 
+    <!-- ------------------------------ 大模型答题 ------------------------------ -->
+
+    <section class="card" aria-labelledby="llm-title">
+      <header class="card__head">
+        <h2 id="llm-title" class="card__title">
+          大模型答题
+          <span class="card__hint">章节测验自动作答：直接问模型，不依赖题库</span>
+        </h2>
+        <span v-if="settings.llm.enabled" class="pill pill--ok">已启用</span>
+        <span v-else class="pill pill--neutral">没配置</span>
+      </header>
+
+      <div class="presets">
+        <span class="label">常用服务（点一下自动填好地址和模型名）</span>
+        <div class="presets__row">
+          <button
+            v-for="preset in LLM_PRESETS"
+            :key="preset.name"
+            type="button"
+            class="btn btn--sm"
+            :title="preset.hint"
+            @click="usePreset(preset)"
+          >
+            {{ preset.name }}
+          </button>
+        </div>
+        <p class="help">
+          这些服务都用同一套 OpenAI 接口。注册 → 建一个 API Key → 粘到下面 → 保存，就能用。
+        </p>
+      </div>
+
+      <div class="form">
+        <div class="field field--wide">
+          <label class="label" for="set-llm-base">接口地址</label>
+          <input
+            id="set-llm-base"
+            v-model="llmBase"
+            class="input mono"
+            type="url"
+            spellcheck="false"
+            placeholder="https://api.deepseek.com/v1"
+          />
+          <p class="help">
+            填到 <code>…/v1</code> 为止，别把 <code>/chat/completions</code> 也贴进来。留空就关掉这个
+            功能，不影响其它东西。
+          </p>
+        </div>
+
+        <div class="field field--wide">
+          <label class="label" for="set-llm-key">API Key</label>
+          <input
+            id="set-llm-key"
+            v-model="llmKey"
+            class="input mono"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            :placeholder="
+              settings.llm.key_set ? `已配置（${settings.llm.api_key}），留空不改` : '粘贴服务商给你的 Key'
+            "
+          />
+          <p class="help">只存在本机配置文件里，回读时打码。本机 Ollama 可以空着不填。</p>
+        </div>
+
+        <div class="field">
+          <label class="label" for="set-llm-model">模型名</label>
+          <input
+            id="set-llm-model"
+            v-model="llmModel"
+            class="input mono"
+            spellcheck="false"
+            placeholder="deepseek-chat"
+          />
+          <p class="help">照抄服务商文档里的型号名即可。</p>
+        </div>
+
+        <div class="field">
+          <label class="label" for="set-llm-conf">把握低于这个值就空着</label>
+          <input
+            id="set-llm-conf"
+            v-model.number="llmConf"
+            class="input"
+            type="number"
+            min="0"
+            max="1"
+            step="0.05"
+          />
+          <p class="help">模型自报的把握低于这个值，这题就不填。宁可漏答，也别猜错。</p>
+        </div>
+      </div>
+
+      <div class="row actions">
+        <button
+          type="button"
+          class="btn btn--primary"
+          :disabled="!dirty || settings.saving"
+          @click="saveAll"
+        >
+          {{ settings.saving ? '保存中…' : '保存设置' }}
+        </button>
+        <button
+          type="button"
+          class="btn"
+          :disabled="llmTesting || !llmBase.trim()"
+          @click="testLlm"
+        >
+          {{ llmTesting ? '测试中…' : '测试连接' }}
+        </button>
+        <button type="button" class="btn" :disabled="!dirty" @click="revert">放弃改动</button>
+        <span class="faint">保存后会在下一次答题时生效</span>
+      </div>
+      <p v-if="llmTestMsg" class="llm-test" :class="llmTestOk ? 'llm-test--ok' : 'llm-test--bad'">
+        {{ llmTestMsg }}
+      </p>
+    </section>
+
     <!-- ------------------------------ 题库 ------------------------------ -->
 
     <section class="card" aria-labelledby="tiku-title">
       <header class="card__head">
         <h2 id="tiku-title" class="card__title">
-          题库
-          <span class="card__hint">章节测验自动答题用，不填就只能手动做</span>
+          题库（备用）
+          <span class="card__hint">没有大模型 Key 时才用；配了大模型就不必管这里</span>
         </h2>
       </header>
 
@@ -570,5 +794,28 @@ onMounted(() => {
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   overflow-wrap: anywhere;
+}
+.presets {
+  margin-bottom: var(--s-3);
+}
+
+.presets__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: var(--s-2) 0 0;
+}
+
+.llm-test {
+  margin: var(--s-2) 0 0;
+  font-size: var(--fs-sm);
+}
+
+.llm-test--ok {
+  color: var(--ok);
+}
+
+.llm-test--bad {
+  color: var(--danger);
 }
 </style>
