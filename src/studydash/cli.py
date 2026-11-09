@@ -242,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = subs.add_parser(
         "quiz",
         parents=[common],
-        help="做章节测验（靠题库；不加 --apply 只清点不交卷）",
+        help="做章节测验（答案来自大模型或题库；不加 --apply 只清点不交卷）",
     )
     p.add_argument("--platform", default="chaoxing", help="平台 id，目前只支持 chaoxing")
     p.add_argument("--apply", action="store_true", help="真的作答并交卷；不加则只清点")
@@ -252,7 +252,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--cover-rate",
         type=float,
         default=-1.0,
-        help="题库覆盖率低于这个比例就不交卷，默认取配置文件里的 tiku.cover_rate（0.8）",
+        help="答题覆盖率低于这个比例就不交卷，默认取配置文件里的 tiku.cover_rate（0.8）",
+    )
+    p.add_argument(
+        "--engine",
+        default="auto",
+        choices=["auto", "llm", "tiku"],
+        help="答案从哪来：auto 优先大模型、没配就退题库；llm 只走大模型；tiku 只走题库",
     )
     p.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     p.set_defaults(func=cmd_quiz)
@@ -1124,7 +1130,7 @@ def cmd_writeback(args: argparse.Namespace) -> int:
         for bucket in writer.unsupported.values():
             parts.extend(f"{label} {count} 个" for label, count in bucket.items())
         ctx.log.warn(
-            "另有 " + "、".join(parts) + " 任务点本工具不做（章节测验要题库、讨论/考试要人工），"
+            "另有 " + "、".join(parts) + " 任务点本工具不做（章节测验请用「测验答题」、讨论/考试要人工），"
             "平台那个「已完成任务点 X/Y」把它们也算进分母"
         )
 
@@ -1201,7 +1207,7 @@ def cmd_quiz(args: argparse.Namespace) -> int:
     往交卷接口发。题库 token 在 ``config.json`` 的 ``tiku.token``，也可以用
     网页版「设置」页填。
     """
-    from .quiz import QuizRunner  # 只在真正用到时导入
+    from .quiz import QuizRunner, choose_answerer  # 只在真正用到时导入
 
     ctx = Ctx(args)
     platform = _opt(args, "platform", "chaoxing")
@@ -1228,9 +1234,22 @@ def cmd_quiz(args: argparse.Namespace) -> int:
 
     if not apply:
         ctx.log.warn("演练模式：不会交卷。确认无误后加 --apply 才会真的作答并提交。")
-    tiku = ctx.config.tiku.client(log=ctx.log.debug)
-    if tiku is None:
-        ctx.log.warn("没配题库 token：只能列出测验，一道也答不了（设置 tiku.token）")
+    answerer, engine = choose_answerer(
+        tiku=ctx.config.tiku,
+        llm=ctx.config.llm,
+        engine=_opt(args, "engine", "auto"),
+        log=ctx.log.debug,
+    )
+    if answerer is None:
+        wanted = _opt(args, "engine", "auto")
+        if wanted == "llm":
+            ctx.log.warn("没配大模型：只能列出测验，一道也答不了（设置 llm.base_url / api_key）")
+        elif wanted == "tiku":
+            ctx.log.warn("没配题库 token：只能列出测验，一道也答不了（设置 tiku.token）")
+        else:
+            ctx.log.warn("大模型和题库都没配：只能列出测验，一道也答不了（设置 llm 或 tiku）")
+    elif engine == "llm":
+        ctx.log.info(f"答案来自大模型：{ctx.config.llm.model or '默认模型'}")
 
     ctx.log.step(f"读取 {platform} 课程与章节")
     courses, _ = aggregate(ctx.config, log=ctx.log, only=[platform])
@@ -1249,7 +1268,7 @@ def cmd_quiz(args: argparse.Namespace) -> int:
         ctx.settings(),
         log=ctx.log,
         apply=apply,
-        tiku=tiku,
+        tiku=answerer,
         cover_rate=cover,
     )
     ctx.log.step("清点章节测验")

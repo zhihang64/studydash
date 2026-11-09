@@ -69,6 +69,8 @@ $common = @(
   '--version-file', "$root\build\version_info.txt",
   '--paths', "$root\src",
   '--add-data', "$root\src\studydash\templates;templates",
+  # 字形参考表必须跟着 cxfont.__file__ 走（它按同目录 data/ 找），层级不能改
+  '--add-data', "$root\src\studydash\data;studydash\data",
   '--add-data', "$root\src\studydash\web\static;studydash\web\static",
   '--exclude-module', 'tkinter', '--exclude-module', 'PIL', '--exclude-module', 'numpy',
   '--exclude-module', 'pandas', '--exclude-module', 'matplotlib', '--exclude-module', 'unittest',

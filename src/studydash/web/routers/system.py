@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sys
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from ... import __version__
-from ... import diagnostics, login
+from ... import __version__, diagnostics, login
+from ...llm import LLMError, LLMSettings
 from ...model import SCHEMA_VERSION
 from ...providers import HttpSettings, discover, metas
 from ...tiku import TikuSettings
@@ -72,6 +73,10 @@ class SettingsPatch(BaseModel):
     tiku: dict[str, Any] | None = Field(
         default=None, description="token / api / cover_rate（题库，章节测验答题用）"
     )
+    llm: dict[str, Any] | None = Field(
+        default=None,
+        description="base_url / api_key / model / min_confidence / timeout（大模型答题）",
+    )
     keep_raw: bool | None = None
 
 
@@ -86,9 +91,62 @@ def patch_settings(patch: SettingsPatch, state: AppState = Depends(get_state)) -
         merged_tiku = config.tiku.to_dict()
         merged_tiku.update({k: v for k, v in patch.tiku.items() if v is not None})
         config.tiku = TikuSettings.from_dict(merged_tiku)
+    if patch.llm:
+        merged_llm = config.llm.to_dict()
+        merged_llm.update({k: v for k, v in patch.llm.items() if v is not None})
+        config.llm = LLMSettings.from_dict(merged_llm)
     if patch.ui:
         config.ui.update({k: v for k, v in patch.ui.items() if v is not None})
     if patch.keep_raw is not None:
         config.keep_raw = bool(patch.keep_raw)
     state.save_config(config)
     return settings_view(state, config)
+
+
+class LLMTestBody(BaseModel):
+    """试连大模型。字段留空 = 用已经存下来的那个。"""
+
+    base_url: str | None = Field(default=None, description="接口地址，留空用已保存的")
+    api_key: str | None = Field(default=None, description="留空或打码值 = 用已保存的 key")
+    model: str | None = Field(default=None, description="模型名，留空用已保存的")
+
+
+@router.post("/settings/llm/test", summary="试连一次大模型")
+def test_llm(body: LLMTestBody, state: AppState = Depends(get_state)) -> dict[str, Any]:
+    """拿一道小学生口算题真实打一次接口。
+
+    填完 key 最想知道的就是「到底通没通」，让它先答应自己一次，比让用户回去
+    答题、再对着「0 道题有答案」猜要强。
+    """
+    config = state.config()
+    merged = config.llm.to_dict()
+    merged.update({k: v for k, v in body.model_dump().items() if v})
+    candidate = LLMSettings.from_dict(merged)
+    try:
+        client = candidate.client()
+    except LLMError as exc:
+        return {"ok": False, "message": str(exc), "elapsed_ms": 0, "model": ""}
+    if client is None:
+        return {
+            "ok": False,
+            "message": "接口地址还是空的，先点上面任意一个服务把地址填上。",
+            "elapsed_ms": 0,
+            "model": "",
+        }
+
+    started = time.monotonic()
+    reply = client.query("1+1 等于几？")
+    elapsed = int((time.monotonic() - started) * 1000)
+    if reply.answer:
+        return {
+            "ok": True,
+            "message": f"连通了，模型回了「{reply.answer[:30]}」",
+            "elapsed_ms": elapsed,
+            "model": client.model,
+        }
+    return {
+        "ok": False,
+        "message": reply.message or "模型没回内容，看一眼接口地址和模型名对不对。",
+        "elapsed_ms": elapsed,
+        "model": client.model,
+    }

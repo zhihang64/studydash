@@ -604,7 +604,7 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
             parts.extend(f"{label} {count} 个" for label, count in bucket.items())
         rep.log(
             "warn",
-            "另有 " + "、".join(parts) + " 任务点本工具不做（章节测验要题库、讨论/考试要人工），"
+            "另有 " + "、".join(parts) + " 任务点本工具不做（章节测验请用「测验答题」、讨论/考试要人工），"
             "平台的任务点总数里包含它们",
         )
 
@@ -765,7 +765,7 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
     默认演练：``apply`` 不为真时只清点「哪门课几道题、题库能覆盖几道」，
     连交卷接口都不会碰。
     """
-    from ..quiz import QuizRunner  # 只在用到时导入
+    from ..quiz import QuizRunner, choose_answerer  # 只在用到时导入
 
     platform = _as_text(options.get("platform"), "chaoxing") or "chaoxing"
     apply = bool(options.get("apply"))
@@ -774,12 +774,20 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
     account = _chaoxing_account(cfg, platform)
 
     cover_rate = _as_float(options.get("cover_rate"), cfg.tiku.cover_rate)
-    tiku = cfg.tiku.client(log=lambda msg: rep.log("debug", msg))
-    if tiku is None:
+    answerer, engine = choose_answerer(
+        tiku=cfg.tiku,
+        llm=cfg.llm,
+        engine=_as_text(options.get("engine"), "auto") or "auto",
+        log=lambda msg: rep.log("debug", msg),
+    )
+    if answerer is None:
         rep.log(
             "warn",
-            "没配题库 token：只能把测验列出来，一道也答不了。去「设置」页填题库 token。",
+            "没配答题来源：只能把测验列出来，一道也答不了。去「设置」页填大模型 API"
+            "（推荐）或题库 token。",
         )
+    elif engine == "llm":
+        rep.log("info", f"答案来自大模型：{cfg.llm.model or '默认模型'}")
     if not apply:
         rep.log("warn", "演练模式：不会交卷。勾上「真的提交」才会作答并交卷。")
 
@@ -799,7 +807,7 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
         cfg.http,
         log=_task_log(rep),
         apply=apply,
-        tiku=tiku,
+        tiku=answerer,
         cover_rate=cover_rate,
     )
 
@@ -833,7 +841,7 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
         rep.log(
             "ok",
             f"演练通过：{counts['total']} 份测验，{counts['questions']} 道题，"
-            f"题库覆盖 {counts['answered']} 道",
+            f"已答出 {counts['answered']} 道",
         )
     elif counts["failed"]:
         rep.log("warn", f"已交卷 {counts['done']} 份，未通过 {counts['failed']} 份")
@@ -843,7 +851,8 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
         "platform": platform,
         "applied": apply,
         "cover_rate": cover_rate,
-        "tiku": bool(tiku),
+        "engine": engine,
+        "tiku": engine == "tiku",
         "counts": counts,
         "targets": results[-200:],
     }

@@ -71,6 +71,7 @@ include = ["studydash*"]
 studydash = [
     "templates/*.html",
     "py.typed",
+    "data/*.bin",
     "web/static/*",
     "web/static/assets/*",
 ]

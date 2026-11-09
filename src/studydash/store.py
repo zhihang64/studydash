@@ -24,15 +24,17 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
+from .llm import LLMSettings
 from .model import SCHEMA_VERSION
 from .providers import AccountConfig, HttpSettings
 from .tiku import TikuSettings
 
-__all__ = ["Workspace", "Config", "CONFIG_NAME", "ENV_HOME", "atomic_write_json"]
+__all__ = ["CONFIG_NAME", "ENV_HOME", "Config", "Workspace", "atomic_write_json"]
 
 CONFIG_NAME = "config.json"
 ENV_HOME = "STUDYDASH_HOME"
@@ -54,7 +56,7 @@ class Workspace:
     root: Path
 
     @classmethod
-    def resolve(cls, home: str | os.PathLike[str] | None = None) -> "Workspace":
+    def resolve(cls, home: str | os.PathLike[str] | None = None) -> Workspace:
         if home:
             return cls(Path(home).expanduser().resolve())
         env = os.environ.get(ENV_HOME)
@@ -90,7 +92,7 @@ class Workspace:
     def dashboard_path(self) -> Path:
         return self.out_dir / "dashboard.html"
 
-    def ensure(self) -> "Workspace":
+    def ensure(self) -> Workspace:
         for path in (self.data_dir, self.raw_dir, self.out_dir):
             path.mkdir(parents=True, exist_ok=True)
         return self
@@ -145,6 +147,8 @@ class Config:
     http: HttpSettings = field(default_factory=HttpSettings)
     #: 题库（章节测验答题用）；token 由用户自己在设置页填
     tiku: TikuSettings = field(default_factory=TikuSettings)
+    #: 大模型答题（OpenAI 兼容接口）；base_url 留空 = 不用
+    llm: LLMSettings = field(default_factory=LLMSettings)
     ui: dict[str, Any] = field(default_factory=dict)
     #: 抓取时自动写进 data/raw/ 的原始响应留档开关
     keep_raw: bool = True
@@ -152,7 +156,7 @@ class Config:
     # -- 读取 -------------------------------------------------------------- #
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Config":
+    def from_dict(cls, data: Mapping[str, Any]) -> Config:
         raw_accounts = data.get("accounts") or []
         accounts: list[AccountConfig] = []
         for item in raw_accounts:
@@ -170,12 +174,13 @@ class Config:
             accounts=accounts,
             http=HttpSettings.from_dict(data.get("http")),
             tiku=TikuSettings.from_dict(data.get("tiku")),
+            llm=LLMSettings.from_dict(data.get("llm")),
             ui=dict(raw_ui) if isinstance(raw_ui, Mapping) else {},
             keep_raw=bool(data.get("keep_raw", True)),
         )
 
     @classmethod
-    def load(cls, path: Path) -> "Config":
+    def load(cls, path: Path) -> Config:
         data = read_json(path)
         if data is None:
             return cls()
@@ -194,6 +199,7 @@ class Config:
             "accounts": [a.to_dict(redact=redact) for a in self.accounts],
             "http": self.http.to_dict(),
             "tiku": self.tiku.to_dict(),
+            "llm": self.llm.to_dict(),
             "ui": dict(self.ui),
             "keep_raw": self.keep_raw,
         }

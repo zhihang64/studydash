@@ -5,6 +5,32 @@
 
 ## [未发布]
 
+### 新增
+
+- **大模型答题**：章节测验的答案来源从一个付费题库扩成「用你自己的大模型」，支持任何
+  OpenAI 兼容接口（DeepSeek / 通义 / Kimi / 智谱 / 本机 Ollama）。题干和选项一起发给
+  模型，强制回 `{"answer", "confidence"}`，置信度低于阈值就不填；非 JSON、答不出选项、
+  未知题型一律跳过不猜。`--engine` 可选 `auto` / `llm` / `tiku`，默认 `auto`：配了大模型
+  就用大模型，没配退回题库（网页上的答题按钮固定走 `auto`）。
+- **「测试连接」按钮**：设置里填完地址和 Key 不用等答题才知道对不对，一键分三段告诉你
+  通不通 / 回的是不是 JSON / 能不能答题（`POST /api/settings/llm/test`）。
+
+### 改进
+
+- **面向零基础的上手体验**：总览页在没有数据时先给一张「三步上手」引导卡
+  （扫码 → 自动同步 → 看板），而不是一片空白；各页 loading 从「整页空白后突然
+  出现」改为骨架屏占位；界面里的「抓取」统一改说「同步」，设置页的技术参数
+  （超时/间隔/重试/并发/UA）收进默认折叠的「高级选项」，外面只留「提前几天提醒」。
+- **动效与手感**：新增路由切换过渡、卡片进场（`.reveal`，按序错开 30ms）、
+  骨架屏扫光（`.skeleton`）；按钮补按下位移与阴影过渡；`tokens.css` 补
+  `--ease-out` / `--ease-spring` / `--dur-enter`（原 `--ease` 进出对称，内容出现显得硬）。
+  全部动画走 `prefers-reduced-motion` 全局降级。
+- **滚动流畅度**：课程列表卡片加 `content-visibility: auto`（`contain-intrinsic-size`
+  11rem），屏幕外不再参与布局与绘制；顶栏去掉 `backdrop-filter: blur(8px)`
+  与半透明混合（Windows 上是 sticky 元素每帧重算高斯模糊的主要掉帧源），
+  改为不透明底色 + 细边框。
+
+
 ## [3.1.0] - 2026-10-22
 
 > 本版是 v2.2.0 之后的第一个正式发布，`3.0.0` 段的内容（多平台聚合器重写）
@@ -36,8 +62,12 @@
 - **题库配置**（`tiku.py` 的 `TikuSettings`）：`config.json` 新增 `tiku: {token, api,
   cover_rate}`，GET `tk.enncy.cn/query?question&token` 取答案，只有回包 `code` 为真才算命中；
   网页端「设置 → 题库」写入，回读时 token 打码（`已配置 …abcd`），留空表示不改。
-- **字体反爬解码**（`cxfont.py`）：纯标准库解析内嵌 TTF 的 `glyf` 轮廓，按字形哈希查
-  `data/font_map_table.json`（vendor 自上游），康熙部首走 NFKC 归一。
+- **字体反爬解码**（`cxfont.py`）：纯标准库解析内嵌 TTF 的 `glyf`/复合字形轮廓，把每个
+  字形栅格成 32×32 二值位图，与随包的 `data/glyph_bits.bin` 做 IoU 排名（`TOP_K=8`）后
+  全局双射消歧；康熙部首走 NFKC 归一。运行期零第三方依赖。
+- **自建字形参考表**（`tools/build_glyph_table.py` + `data/glyph_bits.bin`）：不再引用任何
+  第三方映射字典，改由生成器从 Noto Sans SC（OFL 1.1）现场栅格化 28,066 个字形，1.8 MB。
+  bbox 归一化（不是 em 框——实测 em 框会让内联字体与参考字体对不上，96 个字全部解不出）。
 - **两个新任务类型**：`quiz`（章节测验答题）、`learning`（刷章节学习次数），课程卡上各一个
   两次确认的按钮，走同一套 SSE 进度。
 

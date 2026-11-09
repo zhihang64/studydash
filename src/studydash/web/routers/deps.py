@@ -62,6 +62,7 @@ def settings_view(state: AppState, config: Any) -> dict[str, Any]:
         "home": str(state.workspace.root),
         "http": config.http.to_dict(),
         "tiku": config.tiku.masked(),
+        "llm": config.llm.masked(),
         "ui": {"theme": config.theme(), "alert_days": config.alert_days()},
         "keep_raw": bool(config.keep_raw),
     }

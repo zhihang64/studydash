@@ -349,7 +349,7 @@ class HttpClient:
         url: str,
         *,
         method: str = "GET",
-        data: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | bytes | bytearray | str | None = None,
         headers: Mapping[str, str] | None = None,
         note: str = "",
     ) -> Response:
@@ -447,7 +447,17 @@ class HttpClient:
         }
 
 
-def _encode_body(data: Mapping[str, Any]) -> bytes:
+def _encode_body(data: Mapping[str, Any] | bytes | bytearray | str) -> bytes:
+    """把请求体编码成字节。
+
+    ``Mapping`` 走 form-urlencoded——学习通的接口全是这一种。``bytes`` / ``str``
+    原样发出，给需要 JSON 体的外部服务用（大模型接口就是 ``POST`` 一段 JSON）。
+    JSON 由调用方自己 ``dumps``，这里不猜内容，只负责别把它再编码一遍。
+    """
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    if isinstance(data, str):
+        return data.encode("utf-8")
     clean = {
         k: ("1" if v is True else "0" if v is False else str(v))
         for k, v in data.items()
