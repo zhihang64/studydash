@@ -321,6 +321,40 @@ def answer_to_field(question: Question, answer: str) -> str:
 # 执行
 # --------------------------------------------------------------------------- #
 
+def choose_answerer(
+    *,
+    tiku: Any = None,
+    llm: Any = None,
+    engine: str = "auto",
+    log: Callable[[str], None] | None = None,
+) -> tuple[Any, str]:
+    """挑答题后端，返回 ``(后端或 None, 用了哪个)``。
+
+    ``engine`` 是 ``auto`` / ``llm`` / ``tiku``。自动优先大模型——它能看选项，
+    命中率比「拿题干去检索」高得多；大模型没配再退到题库。指定了就只用那一个，
+    配不好返回 ``None``，这时候调用方该说实话「一道也答不了」，别装作在答题。
+    """
+    pick = (engine or "auto").strip().lower()
+    if pick not in ("auto", "llm", "tiku"):
+        pick = "auto"
+    say = log or (lambda _msg: None)
+    llm_client = None
+    tiku_client = None
+    if pick in ("auto", "llm") and llm is not None:
+        llm_client = llm.client(log=say)
+    if pick in ("auto", "tiku") and tiku is not None:
+        tiku_client = tiku.client(log=say)
+    if pick == "llm":
+        return llm_client, ("llm" if llm_client is not None else "")
+    if pick == "tiku":
+        return tiku_client, ("tiku" if tiku_client is not None else "")
+    if llm_client is not None:
+        return llm_client, "llm"
+    if tiku_client is not None:
+        return tiku_client, "tiku"
+    return None, ""
+
+
 class QuizRunner:
     """把一门课的章节测验做掉。
 
@@ -360,8 +394,9 @@ class QuizRunner:
         )
         self.provider = ChaoxingProvider(account, self.settings, log=log)
         self.blocked = ""
-        #: 每题查询之间歇多久，给题库留余地
-        self.query_delay = 1.0
+        #: 每题查询之间歇多久。题库有频率限制，留 1 秒余地；大模型接口没这毛病，
+        #: 慢的是它自己，再 sleep 纯属白等。
+        self.query_delay = 0.0 if callable(getattr(tiku, "ask", None)) else 1.0
 
     # -- 小工具 ------------------------------------------------------------- #
 
@@ -533,11 +568,23 @@ class QuizRunner:
             result["ok"] = None
             result["status"] = "dry"
             result["reason"] = (
-                f"演练：{len(page.questions)} 道题，题库覆盖 {hits} 道"
+                f"演练：{len(page.questions)} 道题，答上 {hits} 道"
                 f"（{coverage:.0%}），{'会只保存' if save_only else '会交卷'}"
             )
             return result
         return self._submit(target, data, result, coverage=coverage, save_only=save_only)
+
+    def _ask(self, question: Question) -> Any:
+        """问一道题的答案。
+
+        后端有两种：题库（:mod:`studydash.tiku`）只能吃题干，靠检索已收录的题；
+        大模型（:mod:`studydash.llm`）有 ``ask()``，能连选项一起看，命中率高得多。
+        接口形状一致，都返回 ``answer`` / ``message`` 两个字段。
+        """
+        asker = getattr(self.tiku, "ask", None)
+        if callable(asker):
+            return asker(question)
+        return self.tiku.query(question.title)
 
     def _answers(self, page: QuizPage) -> tuple[dict[str, str], int]:
         """逐题查题库并换成平台答案，返回 ``({题号: 答案}, 命中数)``。"""
@@ -548,7 +595,7 @@ class QuizRunner:
             if self.tiku is not None:
                 if index and self.query_delay:
                     self.sleep(self.query_delay)
-                reply = self.tiku.query(question.title)
+                reply = self._ask(question)
                 if reply.answer:
                     field_value = answer_to_field(question, reply.answer)
                     if not field_value:

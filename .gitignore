@@ -1,6 +1,9 @@
 # ---- 含登录态 / 账号页面原文 / 真实课程数据，绝不提交 ----
 config.json
 data/
+# 例外：包内自带的字形参考表要随包发布
+!src/studydash/data/
+!src/studydash/data/**
 out/
 # 测试/调试用的临时工作区（内含 progress.json 与页面原文）
 .tmp_*/

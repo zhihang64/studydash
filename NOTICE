@@ -1,0 +1,31 @@
+studydash
+Copyright (c) 2026 zhihang64
+本程序以 MIT 许可发布，全文见 LICENSE。
+
+--------------------------------------------------------------------------
+第三方资源
+--------------------------------------------------------------------------
+
+src/studydash/data/glyph_bits.bin
+    字形参考表：28,066 个码位的 32x32 二值位图（约 1.8 MB）。
+    由本仓库的 tools/build_glyph_table.py 从下列字体的字形轮廓现场生成，
+    只保存「码位 -> 二值位图」，不包含任何字体轮廓、hinting 或其它字体数据。
+
+    Noto Sans SC
+        Google Inc. / Adobe Systems Incorporated
+        SIL Open Font License, Version 1.1
+        https://github.com/notofonts/noto-cjk
+        https://scripts.sil.org/OFL
+
+    可由生成器互换使用的备选源（同样是自由许可）：
+
+    Source Han Sans CN Normal
+        Adobe Systems Incorporated
+        Apache License, Version 2.0
+        https://github.com/adobe-fonts/source-han-sans
+
+    重新生成：
+        pip install fonttools
+        python tools/build_glyph_table.py
+
+    运行期不需要 fonttools —— 读取位图表、解析页面内联字体全部用标准库完成。
