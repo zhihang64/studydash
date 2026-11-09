@@ -3,7 +3,17 @@
 本文件格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [3.2.0] - 2026-11-09
+
+### 修复
+
+- **作业链接改为真正能答题的 `doHomeWork` 页**：列表页给的地址是手机版中转页
+  `android/mtaskmsgspecial?...`，页面上只有标题、时间和一个「继续答题」按钮，
+  点按钮靠页内 `jump()` 才能跳到真题页。看板之前把这个中转页直接当链接给你，
+  点开就是那个空壳。现在从中转页内联脚本里抠出
+  `work/phone/doHomeWork?...&workAnswerId=...&cpi=...&enc=...` 当链接，
+  待做作业点开就是有题目的真实页面。已提交/已批阅的仍指中转页（那些是「查看作业」，
+  没有答题动作）。
 
 ### 新增
 
