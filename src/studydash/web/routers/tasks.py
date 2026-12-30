@@ -32,11 +32,27 @@ class TaskRequest(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class BatchTasksRequest(BaseModel):
+    items: list[TaskRequest] = Field(default_factory=list, description="要批量入队的任务列表")
+
+
 @router.post("/tasks", status_code=202, summary="建一个任务")
 def create_task(payload: TaskRequest, state: AppState = Depends(get_state)) -> dict[str, Any]:
     runner = operations.resolve(payload.kind)
     task = state.tasks.create(payload.kind, payload.options, runner, state=state)
     return {"task": task.to_dict(full=False)}
+
+
+@router.post("/tasks/batch", status_code=202, summary="批量入队多个任务")
+def create_tasks_batch(
+    payload: BatchTasksRequest, state: AppState = Depends(get_state)
+) -> dict[str, Any]:
+    created: list[dict[str, Any]] = []
+    for item in payload.items[:30]:
+        runner = operations.resolve(item.kind)
+        task = state.tasks.create(item.kind, item.options, runner, state=state)
+        created.append(task.to_dict(full=False))
+    return {"tasks": created}
 
 
 @router.get("/tasks", summary="最近的任务")

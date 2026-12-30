@@ -6,16 +6,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import mimetypes
 import socket
-import sys
-import time
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from ..model import now, parse_dt
+from . import operations
 from .errors import ApiError, to_api_error
 from .security import TOKEN_HEADER, assert_bind_host, client_host, is_loopback, token_ok
 from .state import AppState, boot_payload
@@ -101,7 +103,6 @@ def create_app(
     @app.middleware("http")
     async def guard(request: Request, call_next):
         request_id = uuid.uuid4().hex[:12]
-        started = time.perf_counter()
 
         host = client_host(request)
         if not is_loopback(host):
@@ -236,6 +237,35 @@ def _pick_port(host: str, port: int, *, tries: int = 20):
     )
 
 
+def _start_auto_sync(state: AppState) -> threading.Event:
+    """后台轻量定时同步线程：当用户配置了 ``ui.auto_sync_minutes > 0`` 时自动刷新数据。"""
+    stop = threading.Event()
+
+    def _loop() -> None:
+        # 启动后稍等 15 秒再做首轮检查，不和首屏请求抢资源
+        if stop.wait(15.0):
+            return
+        while not stop.is_set():
+            with contextlib.suppress(Exception):
+                cfg = state.config()
+                minutes = cfg.auto_sync_minutes()
+                if minutes > 0 and cfg.enabled_accounts() and state.tasks.active("fetch") is None:
+                    payload = state.workspace.load_progress() or {}
+                    gen_at = parse_dt((payload.get("meta") or {}).get("generated_at"))
+                    age_min = (
+                        (now() - gen_at).total_seconds() / 60.0 if gen_at is not None else float("inf")
+                    )
+                    if age_min >= minutes:
+                        runner = operations.resolve("fetch")
+                        state.tasks.create("fetch", {}, runner, state=state)
+            if stop.wait(60.0):
+                return
+
+    thread = threading.Thread(target=_loop, name="studydash-autosync", daemon=True)
+    thread.start()
+    return stop
+
+
 def run(
     *,
     home: str | Path | None = None,
@@ -267,7 +297,7 @@ def run(
         log.warn(f"{port - 1} 之前的端口被占用了，改用 {port}")
 
     try:
-        import uvicorn  # noqa: F401
+        import uvicorn
     except ImportError:
         log.error("起网页版需要 fastapi 和 uvicorn，但它们没装。")
         log.warn('  → 装一下：pip install "studydash[web]"')
@@ -280,16 +310,18 @@ def run(
     log.info("")
     log.ok(f"studydash {__version__} 网页版已就绪：{url}")
     log.info(f"  工作区：{state.workspace.root}")
-    log.info(f"  按 Ctrl+C 停止。这个地址只在本机可用。")
+    log.info("  按 Ctrl+C 停止。这个地址只在本机可用。")
     log.info("")
 
     if open_browser:
         import webbrowser
 
-        try:
+        with contextlib.suppress(Exception):            # pragma: no cover - 无桌面环境
             webbrowser.open(url)
-        except Exception:                               # pragma: no cover - 无桌面环境
-            pass
 
-    uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
+    stop_sync = _start_auto_sync(state)
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
+    finally:
+        stop_sync.set()
     return 0

@@ -42,7 +42,7 @@ ENV_HOME = "STUDYDASH_HOME"
 #: Cookie 这类敏感字段在导出时的替换文本
 REDACTED = "<已脱敏>"
 
-_SENSITIVE_KEYS = ("cookie", "token", "password", "secret", "authorization")
+_SENSITIVE_KEYS = ("cookie", "token", "password", "secret", "authorization", "api_key", "apikey")
 
 
 # --------------------------------------------------------------------------- #
@@ -87,6 +87,10 @@ class Workspace:
     @property
     def progress_path(self) -> Path:
         return self.data_dir / "progress.json"
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "studydash.db"
 
     @property
     def dashboard_path(self) -> Path:
@@ -193,7 +197,7 @@ class Config:
     # -- 输出 -------------------------------------------------------------- #
 
     def to_dict(self, *, redact: bool = False) -> dict[str, Any]:
-        return {
+        out = {
             "schema_version": self.schema_version,
             "$schema": "https://raw.githubusercontent.com/zhihang64/studydash/main/config.schema.json",
             "accounts": [a.to_dict(redact=redact) for a in self.accounts],
@@ -203,6 +207,7 @@ class Config:
             "ui": dict(self.ui),
             "keep_raw": self.keep_raw,
         }
+        return _scrub(out) if redact else out
 
     def redacted(self) -> dict[str, Any]:
         """把 Cookie 之类换成占位符，用于 ``config --show`` 和分享排查。"""
@@ -211,22 +216,62 @@ class Config:
 
     # -- 便捷 -------------------------------------------------------------- #
 
-    def enabled_accounts(self, only: Iterable[str] | None = None) -> list[AccountConfig]:
+    def enabled_accounts(
+        self,
+        only: Iterable[str] | None = None,
+        *,
+        label: str = "",
+    ) -> list[AccountConfig]:
         wanted = {p.strip() for p in (only or []) if p and p.strip()}
+        wanted_label = label.strip()
         out = []
         for account in self.accounts:
             if not account.enabled:
                 continue
             if wanted and account.platform not in wanted:
                 continue
+            if wanted_label and (account.label or "默认") != wanted_label:
+                continue
             out.append(account)
         return out
+
+    def find_account(self, platform: str, *, label: str = "") -> AccountConfig | None:
+        """选出该平台下最合适的一条账号配置。
+
+        指定 ``label`` 时严格匹配 ``(platform, label)``；未指定时优先挑
+        **已启用且填了 Cookie** 的账号，再退回已启用的账号，最后才退回第一条
+        同名平台账号——避免同平台停用大号后，上报/答题仍拿已停用大号的旧 Cookie 去跑。
+        """
+        target_label = label.strip()
+        candidates = [a for a in self.accounts if a.platform == platform]
+        if not candidates:
+            return None
+        if target_label:
+            return next(
+                (a for a in candidates if (a.label or "默认") == target_label),
+                None,
+            )
+        for account in candidates:
+            if account.enabled and account.cookie.strip():
+                return account
+        for account in candidates:
+            if account.enabled:
+                return account
+        return candidates[0]
 
     def alert_days(self) -> float:
         try:
             return float(self.ui.get("alert_days", 3))
         except (TypeError, ValueError):
             return 3.0
+
+    def auto_sync_minutes(self) -> int:
+        """后台自动同步间隔（分钟）。0 表示关闭；上限 1440（一天）。"""
+        try:
+            val = int(self.ui.get("auto_sync_minutes", 0))
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(1440, val))
 
     def theme(self) -> str:
         theme = str(self.ui.get("theme") or "auto").lower()
@@ -287,12 +332,22 @@ def atomic_write_json(path: Path, data: Any) -> None:
     """先写同目录临时文件再 ``os.replace``。
 
     中途崩了不会留下半截 JSON —— 看板读到一个截断的 progress.json 比读不到更糟。
+    Windows 上杀毒/索引偶尔短暂锁住目标文件，遇到 PermissionError 重试几次。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt >= 4:
+                raise
+            import time
+
+            time.sleep(0.03 * (attempt + 1))
 
 
 def _scrub(value: Any) -> Any:

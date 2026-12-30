@@ -228,3 +228,22 @@ def test_decode_text_normalizes_kangxi_radicals(font_bytes: bytes) -> None:
 
 def test_unradical_leaves_plain_chars() -> None:
     assert cxfont._unradical("石头abc") == "石头abc"
+
+
+def test_decode_text_caches_page_wide_table_without_reparsing_font(
+    font_bytes: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一份页面内联字体连续解 20 次题干和选项，只应做 1 次字形光栅化与全局双射，不能重复算 20 次。"""
+    cxfont.clear_cache() if hasattr(cxfont, "clear_cache") else None
+    html = _font_html(font_bytes)
+    calls = {"n": 0}
+    orig_tables = cxfont._tables
+
+    def counted_tables(data: bytes):
+        calls["n"] += 1
+        return orig_tables(data)
+
+    monkeypatch.setattr(cxfont, "_tables", counted_tables)
+    for code, want in KNOWN.items():
+        assert cxfont.decode_text(html, chr(code)) == want
+    assert calls["n"] == 1, f"同一字体被重复解析了 {calls['n']} 次"

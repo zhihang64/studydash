@@ -31,6 +31,7 @@ Firefox 的 ``cookies.sqlite`` 是明文的，顺手也支持了。
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -46,16 +47,16 @@ from pathlib import Path
 from .model import now
 
 __all__ = [
-    "Cookie",
-    "BrowserError",
     "BROWSERS",
+    "BrowserError",
+    "Cookie",
     "available",
+    "chaoxing_cookie",
+    "cookie_header",
+    "educoder_cookie",
+    "icourse163_cookie",
     "profiles",
     "read_cookies",
-    "cookie_header",
-    "chaoxing_cookie",
-    "icourse163_cookie",
-    "educoder_cookie",
 ]
 
 # Windows FILETIME 的起点（1601-01-01 UTC），Chromium 的过期时间以它为准
@@ -256,10 +257,8 @@ def _copy_db(src: Path, workdir: Path, browser: str = "") -> Path:
     for suffix in ("-wal", "-shm"):
         side = src.with_name(src.name + suffix)
         if side.is_file():
-            try:
+            with contextlib.suppress(OSError):
                 shutil.copyfile(side, dst.with_name(dst.name + suffix))
-            except OSError:
-                pass
     return dst
 
 
@@ -278,7 +277,6 @@ def _read_chromium(
             raise BrowserError(f"打不开 {src}：{exc}") from exc
         try:
             con.row_factory = sqlite3.Row
-            version = _db_version(con)
             rows = con.execute(
                 "SELECT host_key, name, value, encrypted_value, path, expires_utc,"
                 " is_secure, is_httponly FROM cookies"
@@ -307,7 +305,7 @@ def _read_chromium(
                 continue
             try:
                 raw = _decrypt_chromium(blob, key)
-            except Exception:                                  # noqa: BLE001
+            except Exception:
                 continue
             raw, stripped = _strip_domain_hash(raw, row["host_key"])
             domain_bound += 1 if stripped else 0
@@ -327,9 +325,9 @@ def _read_chromium(
         )
     if app_bound and not out:
         raise BrowserError(
-            f"这个配置档里的 Cookie 是 v20（app-bound）加密的，本工具解不开。\n"
-            f"      两个办法：(1) 用 --browser 让浏览器自己登录再抓取；\n"
-            f"      (2) 从浏览器扩展导出 Cookie 后喂给 --file。"
+            "这个配置档里的 Cookie 是 v20（app-bound）加密的，本工具解不开。\n"
+            "      两个办法：(1) 用 --browser 让浏览器自己登录再抓取；\n"
+            "      (2) 从浏览器扩展导出 Cookie 后喂给 --file。"
         )
     return out
 
@@ -569,20 +567,50 @@ def _strip_domain_hash(raw: bytes, host_key: str) -> tuple[bytes, bool]:
 # 组装成请求头
 # --------------------------------------------------------------------------- #
 
-def cookie_header(cookies: list[Cookie], *, domain: str, path: str = "/") -> str:
+def cookie_header(
+    cookies: list[Cookie],
+    *,
+    domain: str = "",
+    domains: tuple[str, ...] = (),
+    path: str = "/",
+) -> str:
     """按请求方域/路径挑出该发的 Cookie，拼成 ``Cookie:`` 头的值。
 
     只挑名称，不带属性——HttpOnly 的条目在浏览器里也照样会随请求发出去，
-    这正是我们要复刻的行为。
+    这正是我们要复刻的行为。当传入 ``domains`` 域族时，同一平台不同子域或关联域
+    （如 ``passport2.chaoxing.com`` / ``.163.com``）下的会话项也会一并保留，
+    同名项优先取直接命中 ``domain`` 主机的那条。
     """
     host = domain.lstrip(".").lower()
+    roots = tuple(d.lstrip(".").lower() for d in domains if d)
+
+    def _matches_host(cdom: str) -> bool:
+        return bool(host) and (host == cdom or host.endswith("." + cdom))
+
+    def _matches_family(cdom: str) -> bool:
+        if not roots:
+            return False
+        return any(
+            cdom == r or cdom.endswith("." + r) or r.endswith("." + cdom)
+            for r in roots
+        )
+
+    ordered = sorted(
+        cookies,
+        key=lambda c: (
+            1 if _matches_host((c.domain or "").lstrip(".").lower()) else 0,
+            len(c.domain or ""),
+        ),
+        reverse=True,
+    )
     picked: list[Cookie] = []
     seen: set[str] = set()
-    for c in sorted(cookies, key=lambda c: len(c.domain), reverse=True):
+    for c in ordered:
         cdom = (c.domain or "").lstrip(".").lower()
-        if not (host == cdom or host.endswith("." + cdom)):
+        if not (_matches_host(cdom) or _matches_family(cdom)):
             continue
-        if not (c.path or "/") == "/" and not path.startswith(c.path or "/"):
+        cpath = c.path or "/"
+        if cpath != "/" and not path.startswith(cpath):
             continue
         if c.name in seen:
             continue
@@ -609,9 +637,9 @@ def chaoxing_cookie(
             f"{BROWSERS[_normalize(browser)]['name']} 里没有超星的 Cookie。\n"
             "      先在浏览器里打开 chaoxing.com 并登录，然后重跑这条命令。"
         )
-    header = cookie_header(got, domain="i.chaoxing.com")
+    header = cookie_header(got, domain="i.chaoxing.com", domains=domains)
     if not header:
-        raise BrowserError("找到了超星的 Cookie，但都不适用于 i.chaoxing.com")
+        raise BrowserError("找到了超星的 Cookie，但都不适用于超星域名")
     return header, got
 
 
@@ -632,7 +660,7 @@ def icourse163_cookie(
             f"{BROWSERS[_normalize(browser)]['name']} 里没有中国大学 MOOC 的 Cookie。\n"
             "      先在浏览器里打开 icourse163.org 并登录，然后重跑这条命令。"
         )
-    header = cookie_header(got, domain="www.icourse163.org")
+    header = cookie_header(got, domain="www.icourse163.org", domains=domains)
     if not header:
         raise BrowserError("找到了中国大学 MOOC 的 Cookie，但都不适用于 www.icourse163.org")
     return header, got
@@ -652,7 +680,7 @@ def educoder_cookie(
             f"{BROWSERS[_normalize(browser)]['name']} 里没有头歌的 Cookie。\n"
             "      先在浏览器里打开 educoder.net 并登录，然后重跑这条命令。"
         )
-    header = cookie_header(got, domain="www.educoder.net")
+    header = cookie_header(got, domain="www.educoder.net", domains=domains)
     if not header:
         raise BrowserError("找到了头歌的 Cookie，但都不适用于 www.educoder.net")
     return header, got

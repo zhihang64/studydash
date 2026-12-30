@@ -14,16 +14,19 @@ import type {
   AccountView,
   ApiErrorBody,
   CheckItem,
+  CourseRefreshReply,
   DemoSelfSummary,
   ErrorCode,
   HealthInfo,
+  HiddenCoursesReply,
   LLMTestResult,
   PayloadMetaView,
   PayloadView,
   PlatformMeta,
-  HiddenCoursesReply,
+  QuizPreviewReply,
   SettingsPatch,
   SettingsView,
+  TargetPreviewReply,
   TaskKind,
   TaskLogLine,
   TaskView,
@@ -53,6 +56,11 @@ export class ApiError extends Error {
   /** 缺依赖、没数据这类是「还没准备好」，界面该显示引导而不是报错红条。 */
   get needsSetup(): boolean {
     return this.code === 'not_found' || this.code === 'invalid_request'
+  }
+
+  /** 本地服务访问令牌失效（服务重启过），只有这种才需要整页刷新。 */
+  get isSessionExpired(): boolean {
+    return this.code === 'unauthorized'
   }
 
   get isAuth(): boolean {
@@ -123,8 +131,16 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       cache: 'no-store',
     })
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError' && timeoutMs > 0 && !signal?.aborted) {
-      throw new ApiError('internal', '请求超时了。后端可能正在做很慢的事（比如同步），稍等一下再试。')
+    const isTimeout =
+      err instanceof DOMException &&
+      (err.name === 'AbortError' || err.name === 'TimeoutError') &&
+      timeoutMs > 0 &&
+      !signal?.aborted
+    if (isTimeout) {
+      throw new ApiError(
+        'internal',
+        '请求超时了（本机服务仍在运行）。课程章节过多时请稍后重试，或直接点「整门课入队」放后台跑。',
+      )
     }
     throw new ApiError('internal', '连不上本机的后端服务。是不是把 studydash 关掉了？')
   } finally {
@@ -158,9 +174,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         status: response.status,
       },
     )
-    // 令牌失效时，页面上任何一个请求都会 401。让它们各自弹一次 toast 只会刷屏，
-    // 所以在这里向上报一次，由外壳统一换成「刷新页面」的整屏提示。
-    if (apiError.isAuth) notifyFailure(apiError)
+    // 仅当本机 Web 服务的访问令牌失效（401 unauthorized）时才触发全局整屏刷新提示；
+    // 平台侧 Cookie 过期（auth_error）是正常业务错误，绝不能把整个页面锁死。
+    if (apiError.isSessionExpired) notifyFailure(apiError)
     throw apiError
   }
 
@@ -235,8 +251,36 @@ export const api = {
   task: (id: string) => request<TaskView>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (kind: string, options: Record<string, unknown> = {}) =>
     request<{ task: TaskView }>('/tasks', { method: 'POST', body: { kind, options } }),
+  createTasksBatch: (items: { kind: string; options: Record<string, unknown> }[]) =>
+    request<{ tasks: TaskView[] }>('/tasks/batch', { method: 'POST', body: { items } }),
   cancelTask: (id: string) =>
     request<TaskView>(`/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+
+  refreshCourse: (payload: {
+    platform: string
+    course_id: string
+    course_key?: string
+    label?: string
+  }) => request<CourseRefreshReply>('/courses/refresh', { method: 'POST', body: payload, timeoutMs: 60_000 }),
+
+  previewTargets: (payload: {
+    platform?: string
+    course_id: string
+    label?: string
+    kinds?: string[]
+    force?: boolean
+    max_chapters?: number
+    chapter_offset?: number
+  }) => request<TargetPreviewReply>('/courses/preview/targets', { method: 'POST', body: payload, timeoutMs: 120_000 }),
+
+  previewQuizzes: (payload: {
+    platform?: string
+    course_id: string
+    label?: string
+    solve?: boolean
+    engine?: string
+    job_ids?: string[]
+  }) => request<QuizPreviewReply>('/courses/preview/quizzes', { method: 'POST', body: payload, timeoutMs: 180_000 }),
 }
 
 /**
@@ -286,6 +330,16 @@ export function streamTask(
       return
     }
 
+    if (response.status === 401) {
+      notifyFailure(
+        new ApiError('unauthorized', '访问令牌已经失效', {
+          hint: '服务重启后令牌会变，刷新页面即可恢复。',
+          status: 401,
+        }),
+      )
+      return
+    }
+
     if (!response.ok || !response.body) {
       if (!closed) handlers.onError?.(new Error(`任务进度流连不上（HTTP ${response.status}）`))
       return
@@ -294,6 +348,14 @@ export function streamTask(
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
+    let sawDone = false
+    const wrappedHandlers: Parameters<typeof streamTask>[1] = {
+      ...handlers,
+      onDone: (task) => {
+        sawDone = true
+        handlers.onDone?.(task)
+      },
+    }
 
     try {
       for (;;) {
@@ -306,9 +368,17 @@ export function streamTask(
         while (split !== -1) {
           const frame = buffer.slice(0, split)
           buffer = buffer.slice(split + 2)
-          dispatchFrame(frame, handlers)
+          dispatchFrame(frame, wrappedHandlers)
           split = buffer.indexOf('\n\n')
         }
+      }
+      buffer += decoder.decode()
+      if (buffer.trim()) {
+        dispatchFrame(buffer, wrappedHandlers)
+      }
+      // 连接在收到 event: done 之前提前 EOF：通知上层无缝降级轮询，绝不让任务永久卡死。
+      if (!closed && !sawDone) {
+        handlers.onError?.(new Error('任务进度流提前关闭，正在切换轮询'))
       }
     } catch (err) {
       if (!closed && !(err instanceof DOMException)) handlers.onError?.(err as Error)

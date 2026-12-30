@@ -3,26 +3,24 @@
 > 写给接手的下一个对话/下一个人。目标：读完这份，不用回溯历史就能继续干活，
 > 并且**不会重踩已经踩过的坑**。
 >
-> 最后更新：v3.0.0 + 超星作业/待办接入 + 超星章节剩余任务点 + MOOC 数据接入 +
-> 隐藏课程 + 头歌接入（工作区未提交），2026-10-20。
+> 最后更新：v3.3.0（全模块审计与修复收口：安全脱敏、同平台多账号、超星卡片去重与单门课快速定位、
+> 整页字体双射消歧与测验答题、跨平台抓取并发与年份/结课边界、CDP 登录锁回退与跨子域会话合并），2026-12-29。
 
 ---
 
 ## 1. 这个项目是什么
 
 **studydash**：本机运行的多平台学习进度聚合看板。把你在超星学习通 / 中国大学 MOOC /
-智慧树上的课程、进度、作业截止时间汇总成一个页面，一眼看清哪门课落后、什么要到期。
+头歌（EduCoder）/ 智慧树上的课程、进度、作业截止时间汇总成一个页面，一眼看清哪门课落后、什么要到期。
 
-**它不是**：不是刷课工具、不是代刷/自动答题/自动提交工具。它只发 GET（少数查询型 POST
-打白名单地址），不发任何写操作。这条边界写在 `src/studydash/http.py:43`
-（`_FORBIDDEN_IN_POST_ENDPOINT`：命中 `submit|save|answer|commit|upload|create|delete|
-update|modify|doWork|doHomeWork|finish|report|sign|checkin|submitWork` 直接拒），
-也写在 README 和每个页面的页脚。**接手后不要把这条边界松掉**，松掉整个项目的性质就变了。
+**默认只读 + 隔离写模块**：抓取链路只发 GET（少数查询型 POST 打白名单地址），
+这条边界写在 `src/studydash/http.py`（`_FORBIDDEN_IN_POST_ENDPOINT`）并由
+`studydash doctor` 静态扫描源码保障；v3.1+ 的超星实验性写操作单独隔离在
+`writeback.py` / `quiz.py` / `learning.py` 中，默认只演练，必须显式 `--apply`
+或在网页二次确认才发请求。**接手后不要把只读抓取层的闸门松掉**。
 
 - 仓库：`https://github.com/zhihang64/studydash`（public）
-- 本地路径：`D:\DSH chat\studydash`
-- 版本：`3.0.0`（唯一源头 `src/studydash/__init__.py:15`，CI/README/exe 都从这读）
-- 已打 tag：`v1.0.0` `v2.0.0` `v2.1.0` `v2.2.0`。**v3.0.0 还没打**（原因见 §7）
+- 版本：`3.3.0`（唯一源头 `src/studydash/__init__.py`，CI / `web/package.json` / exe 都从这读）
 
 ### 技术栈与刻意的取舍
 

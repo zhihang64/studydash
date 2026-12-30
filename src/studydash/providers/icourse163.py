@@ -182,11 +182,14 @@ class Icourse163Provider(RpcProvider):
     # ------------------------------------------------------------------ #
 
     def _attach_assignments(self, courses: list[Course]) -> None:
-        for course in courses:
+        targets = [c for c in courses if str(c.extra.get("term_id") or "")]
+        if not targets:
+            return
+        auth_errors: list[AuthError] = []
+
+        def fetch_one(course: Course) -> list[Assignment]:
             term_id = str(course.extra.get("term_id") or "")
-            if not term_id:
-                continue
-            payload = self.http.post_query_json(
+            payload = self._client().post_query_json(
                 self._with_csrf(TERM_RPC),
                 {"termId": term_id, "isDraft": 0, "excludeUnrelease": 0},
                 note=f"学期 {course.name}",
@@ -194,15 +197,23 @@ class Icourse163Provider(RpcProvider):
             )
             if payload is None:
                 self.log.warn(f"{self.meta.name}: {course.name} 的学期详情没取到")
-                continue
+                return []
             try:
                 self._check_rpc(payload, f"{course.name} 学期详情")
-            except AuthError:
-                raise                                     # 会话失效，整轮都别继续了
+            except AuthError as exc:
+                auth_errors.append(exc)
+                return []
             except ProviderError as exc:
                 self.log.warn(str(exc))
-                continue
-            course.assignments.extend(self.parse_term(payload, course))
+                return []
+            return self.parse_term(payload, course)
+
+        results = self.map_concurrent(fetch_one, targets)
+        if auth_errors:
+            raise auth_errors[0]
+        for course, items in zip(targets, results, strict=False):
+            if items:
+                course.assignments.extend(items)
 
     def parse_term(self, payload: Any, course: Course) -> list[Assignment]:
         result = payload.get("result") if isinstance(payload, dict) else None

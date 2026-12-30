@@ -31,11 +31,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from . import browsers, cdp, qr
 from .http import HttpClient, HttpError
@@ -285,11 +287,17 @@ def _finish(client: HttpClient, token: str, *, log=None) -> Session:
 
 
 def session_cookie(client: HttpClient) -> str:
-    """从 Cookie 罐里取本站的会话头。"""
+    """从 Cookie 罐里合并出本站与网易 URS（.163.com）的完整会话头。"""
+    merged: dict[str, str] = {}
     header = client.cookie_header(BASE + "/")
-    if header:
-        return header
-    return "; ".join(f"{name}={value}" for name, value in client.jar_cookies())
+    for chunk in (header or "").split(";"):
+        key, sep, val = chunk.strip().partition("=")
+        if sep and key.strip() and val.strip():
+            merged.setdefault(key.strip(), val.strip())
+    for name, value in client.jar_cookies():
+        if name and value:
+            merged.setdefault(name, value)
+    return "; ".join(f"{name}={value}" for name, value in merged.items())
 
 
 # --------------------------------------------------------------------------- #
@@ -329,10 +337,8 @@ def check(cookie: str, *, timeout: float = 10.0, log=None) -> Session:
     csrf = _cookie_value(cookie, "NTESSTUDYSI")
     if not csrf:
         # 有些导出的 Cookie 不带这个域下的项；访问一次首页就能让服务端补上。
-        try:
+        with contextlib.suppress(HttpError, ProviderError):
             client.get(LOGIN_HOME, note="登录态自检（取会话参数）")
-        except (HttpError, ProviderError):
-            pass
         csrf = _jar_value(client, "NTESSTUDYSI")
 
     url = USERINFO_URL + (f"?csrfKey={csrf}" if csrf else "")
@@ -443,7 +449,9 @@ def from_live(
                 for cookie in _cdp_cookies(items)
                 if _is_icourse_host(cookie.domain)
             ]
-            header = browsers.cookie_header(hits, domain="www.icourse163.org")
+            header = browsers.cookie_header(
+                hits, domain="www.icourse163.org", domains=browsers.ICOURSE163_DOMAINS
+            )
             if not header or header == checked:
                 continue
             checked = header

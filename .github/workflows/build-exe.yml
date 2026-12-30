@@ -27,12 +27,16 @@ jobs:
       - name: 安装测试依赖
         # tests/test_web.py 会 import fastapi；TestClient 要 httpx。
         # 少装任何一个，整个测试 job 直接红。
-        run: python -m pip install --disable-pip-version-check pytest fastapi uvicorn httpx
+        run: python -m pip install --disable-pip-version-check pytest ruff fastapi uvicorn httpx
+
+      - name: 代码规范与语法检查
+        run: python -m ruff check src tests
 
       - name: 跑测试
         env:
           PYTHONPATH: src
           PYTHONUTF8: '1'
+          STUDYDASH_NO_GUI: '1'
         run: python -m pytest -q
 
       - name: 只读承诺自检
@@ -43,6 +47,19 @@ jobs:
         run: |
           python -m studydash doctor
           if ($LASTEXITCODE -ne 0) { throw "doctor 自检未通过（退出码 $LASTEXITCODE）" }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 前端类型检查与单测
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
 
   package:
     needs: test

@@ -13,40 +13,41 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
-from typing import Any, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from typing import Any
 
-from .base import (  # noqa: F401 - 对外统一从这里导出
+from .base import (
+    REGISTRY,
+    STATUS_LABEL,
     AccountConfig,
     AuthError,
     HttpSettings,
     Provider,
     ProviderError,
     ProviderMeta,
-    REGISTRY,
     RedirectedError,
-    STATUS_LABEL,
     map_concurrent,
     register,
 )
 
 __all__ = [
+    "ENTRY_POINT_GROUP",
     "REGISTRY",
-    "register",
-    "discover",
-    "get",
-    "metas",
-    "build",
-    "create",
+    "STATUS_LABEL",
     "AccountConfig",
+    "AuthError",
     "HttpSettings",
     "Provider",
-    "ProviderMeta",
     "ProviderError",
-    "AuthError",
+    "ProviderMeta",
     "RedirectedError",
-    "STATUS_LABEL",
+    "build",
+    "create",
+    "discover",
+    "get",
     "map_concurrent",
-    "ENTRY_POINT_GROUP",
+    "metas",
+    "register",
 ]
 
 ENTRY_POINT_GROUP = "studydash.providers"
@@ -65,7 +66,7 @@ def discover(*, reload: bool = False) -> dict[str, type[Provider]]:
             continue
         try:
             importlib.import_module(f"{__name__}.{name}")
-        except Exception as exc:                            # noqa: BLE001
+        except Exception as exc:
             # 单个适配器 import 失败不能拖垮整个程序
             print(f"! 适配器 {name} 载入失败: {exc}")
 
@@ -75,9 +76,9 @@ def discover(*, reload: bool = False) -> dict[str, type[Provider]]:
         for ep in entry_points(group=ENTRY_POINT_GROUP):
             try:
                 ep.load()
-            except Exception as exc:                        # noqa: BLE001
+            except Exception as exc:
                 print(f"! 外部适配器 {ep.name} 载入失败: {exc}")
-    except Exception:                                       # noqa: BLE001
+    except Exception:
         pass
 
     _DISCOVERED = True

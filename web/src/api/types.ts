@@ -48,12 +48,23 @@ export interface TaskLogLine {
   text: string
 }
 
+export interface TaskMeta {
+  platform?: string
+  label?: string
+  course_id?: string
+  course_name?: string
+  course_key?: string
+  apply?: boolean
+  kinds?: string[]
+}
+
 export interface TaskView {
   id: string
   kind: string
   state: TaskState | string
   progress: number
   message: string
+  meta?: TaskMeta
   created_at: string
   started_at: string | null
   ended_at: string | null
@@ -64,6 +75,92 @@ export interface TaskView {
   logs?: TaskLogLine[]
   /** 扫码任务的二维码等：key → 值（二维码是 data: URL） */
   artifacts?: Record<string, string>
+}
+
+export interface TargetPreviewItem {
+  jobid: string
+  object_id: string
+  knowledge_id: string
+  chapter: string
+  title: string
+  kind: string
+  kind_label: string
+  status: 'pending' | 'passed' | 'face_capture' | 'stuck' | 'unavailable' | string
+  reason: string
+  passed: boolean
+  duration: number
+  play_time_s: number
+  face_capture: boolean
+  selectable: boolean
+}
+
+export interface TargetPreviewReply {
+  course_id: string
+  course_name: string
+  mission: { done: number; total: number } | null
+  counts: {
+    total: number
+    pending: number
+    passed: number
+    face_capture: number
+    stuck: number
+    unavailable: number
+    unsupported: number
+  }
+  unsupported: Record<string, number>
+  course_capture?: {
+    enabled: boolean
+    flags: string[]
+  }
+  items: TargetPreviewItem[]
+  total_chapters?: number
+  scanned_chapters?: number
+  has_more?: boolean
+  cached: boolean
+}
+
+export interface QuizPreviewQuestion {
+  id: string
+  type: string
+  type_label: string
+  title: string
+  options: { key: string; text: string }[]
+  answer: string
+  raw_answer: string
+  confidence: number | null
+  matched: boolean
+  note: string
+}
+
+export interface QuizPreviewItem {
+  jobid: string
+  work_id: string
+  knowledge_id: string
+  chapter: string
+  title: string
+  label: string
+  status: string
+  reason: string
+  total: number
+  answered: number
+  coverage: number
+  would_submit: boolean
+  questions: QuizPreviewQuestion[]
+}
+
+export interface QuizPreviewReply {
+  course_id: string
+  course_name: string
+  engine: string
+  cover_rate: number
+  solved: boolean
+  quizzes: QuizPreviewItem[]
+}
+
+export interface CourseRefreshReply {
+  course: CourseView
+  overview: OverviewView
+  generated_at: string | null
 }
 
 export interface TaskKind {
@@ -155,7 +252,7 @@ export interface SettingsView {
   http: HttpSettings
   tiku: TikuSettings
   llm: LLMSettings
-  ui: { theme: 'auto' | 'light' | 'dark'; alert_days: number }
+  ui: { theme: 'auto' | 'light' | 'dark'; alert_days: number; auto_sync_minutes?: number }
   keep_raw: boolean
 }
 
@@ -163,7 +260,7 @@ export interface SettingsPatch {
   http?: Partial<HttpSettings>
   tiku?: Partial<Pick<TikuSettings, 'token' | 'api' | 'cover_rate'>>
   llm?: Partial<Pick<LLMSettings, 'base_url' | 'api_key' | 'model' | 'min_confidence' | 'timeout'>>
-  ui?: { theme?: 'auto' | 'light' | 'dark'; alert_days?: number }
+  ui?: { theme?: 'auto' | 'light' | 'dark'; alert_days?: number; auto_sync_minutes?: number }
   keep_raw?: boolean
 }
 

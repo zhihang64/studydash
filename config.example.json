@@ -1,19 +1,28 @@
 {
   "$schema": "./config.schema.json",
   "schema_version": 2,
+  "keep_raw": true,
   "http": {
     "timeout": 8.0,
     "delay": 0.4,
     "retries": 2,
-    "fetch_workers": 1,
+    "fetch_workers": 3,
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
   },
   "ui": {
     "alert_days": 3.0,
-    "theme": "auto"
+    "theme": "auto",
+    "auto_sync_minutes": 0
+  },
+  "llm": {
+    "base_url": "",
+    "api_key": "",
+    "model": "deepseek-chat",
+    "min_confidence": 0.6,
+    "timeout": 60.0
   },
   "tiku": {
-    "token": "题库服务的 token，留空表示不用自动答题",
+    "token": "",
     "api": "https://tk.enncy.cn/query",
     "cover_rate": 0.8
   },
@@ -22,19 +31,26 @@
       "platform": "chaoxing",
       "label": "我的超星账号",
       "enabled": true,
-      "cookie": "把浏览器里登录后的完整 Cookie 串粘到这里，形如：_uid=1234567; _d=...; UID=...; vc3=...;",
+      "cookie": "运行 studydash web 扫码登录即可自动写入，或粘贴完整 Cookie：_uid=1234567; _d=...; UID=...; vc3=...;",
       "options": {
+        "works": true,
+        "max_work_details": 60,
         "chapters": false
       }
     },
     {
-      "platform": "chaoxing_stat",
-      "label": "超星学习统计（复用上面那份 Cookie）",
+      "platform": "icourse163",
+      "label": "我的中国大学 MOOC",
       "enabled": false,
-      "cookie": "和 platform=chaoxing 那条填同一串 Cookie 即可，不用另外登录",
-      "options": {
-        "max_courses": 60
-      }
+      "cookie": "扫码登录自动写入，或粘贴包含 NTESSTUDYSI=... 的完整 Cookie",
+      "options": {}
+    },
+    {
+      "platform": "educoder",
+      "label": "我的头歌账号",
+      "enabled": false,
+      "cookie": "网页版选择「打开独立窗口登录」或粘贴包含 _educoder_session=... 的完整 Cookie",
+      "options": {}
     }
   ]
 }

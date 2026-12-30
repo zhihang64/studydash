@@ -385,3 +385,71 @@ def test_option_label_strips_letter_prefix_with_space() -> None:
     """
     page = parse_page(html)
     assert page.questions[0].options == [("A", "太湖石"), ("B", "灵璧石")]
+
+
+def test_parse_page_strips_question_index_type_and_score_prefixes() -> None:
+    """真实测验页的 Zy_TItle 常带「1【单选题】（5.0分）」前缀，不剥掉会导致题库检索整批 miss。"""
+    html = """
+    <div class="singleQuesId" data="10">
+      <div class="TiMu" data="0">
+        <div class="Zy_TItle">1【单选题】（5.0分）太湖石的审美四字诀是什么？</div>
+        <ul><li aria-label="A、瘦漏透皱"></li></ul>
+      </div>
+    </div>
+    """
+    page = parse_page(html)
+    assert page.questions[0].title == "太湖石的审美四字诀是什么？"
+
+
+def test_iter_targets_skips_already_passed_quizzes_and_stops_at_declared_cards(monkeypatch) -> None:
+    """已经做完（isPassed=True 或 job=False）的章节测验不能再列进待答列表，且单卡页不再请求 page=1。"""
+    runner = _runner()
+    monkeypatch.setattr(runner.provider, "_chapters_of", lambda _c, **kw: [("1001", "第一章")])
+    seen_pages: list[int] = []
+
+    def fake_cards(_c, _k, page: int):
+        seen_pages.append(page)
+        return {
+            "cards": [{"id": 1}],
+            "defaults": {"clazzId": "9", "cpi": "77", "ktoken": "KT", "knowledgeid": "1001"},
+            "attachments": [
+                {"type": "workid", "job": False, "isPassed": True, "jobid": "work-done", "enc": "E0"},
+                {"type": "workid", "job": True, "isPassed": False, "jobid": "work-todo", "enc": "E1"},
+            ],
+        }
+
+    monkeypatch.setattr(runner, "_cards", fake_cards)
+    targets = list(runner.iter_targets(_course()))
+    assert [t.jobid for t in targets] == ["work-todo"]
+    assert seen_pages == [0]
+
+
+def test_solve_already_submitted_readonly_page_skips_instead_of_failing() -> None:
+    """已交卷的测验打开后是只读成绩页（无答题表单），应标记 skipped 而非报错 failed。"""
+    runner = _runner(apply=True)
+    readonly_html = "<html><body><div class='mark'>我的答案：A</div><div>正确答案：A</div></body></html>"
+    runner.http = FakeHttp(readonly_html)
+    res = runner.solve(_target())
+    assert res["status"] == "skipped"
+    assert res["ok"] is None
+    assert "已提交" in res["reason"]
+
+
+def test_submit_data_splits_multi_blank_completion_answers() -> None:
+    """多空填空题（tiankongsize > 1）提交表单需要把答案拆进 answerEditor{id}{1..N}。"""
+    html = """
+    <form id="form1">
+      <input type="hidden" name="courseId" value="1">
+      <input type="hidden" name="tiankongsize333" value="2">
+    </form>
+    <div class="singleQuesId" data="333">
+      <div class="TiMu" data="2">
+        <div class="Zy_TItle">1【填空题】四大名石包括____和____。</div>
+      </div>
+    </div>
+    """
+    page = parse_page(html)
+    data = page.submit_data({"333": "太湖石；灵璧石"}, save_only=False)
+    assert data["tiankongsize333"] == "2"
+    assert data["answerEditor3331"] == "太湖石"
+    assert data["answerEditor3332"] == "灵璧石"

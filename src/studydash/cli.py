@@ -32,8 +32,9 @@ import os
 import sys
 import traceback
 import webbrowser
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from . import __version__, diagnostics, educoder_login, login, mooclogin, passlogin, qrlogin
 from .aggregate import aggregate, build_payload, demo_courses, summary_lines, sync_payload
@@ -41,9 +42,9 @@ from .log import Log
 from .model import SCHEMA_VERSION, Account, classify_all, iso, now
 from .providers import AccountConfig, HttpSettings, ProviderError, build, discover, ids, metas
 from .render import render
-from .store import CONFIG_NAME, ENV_HOME, Config, Workspace, atomic_write_json, read_json
+from .store import ENV_HOME, Config, Workspace, atomic_write_json, read_json
 
-__all__ = ["main", "build_parser"]
+__all__ = ["build_parser", "main"]
 
 FROZEN = bool(getattr(sys, "frozen", False))
 PROG = "studydash"
@@ -177,6 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = subs.add_parser("probe", parents=[common], help="抓取并留档某平台的原始响应")
     p.add_argument("platform", nargs="?", help="平台 id；留空则探测所有已配置的平台")
+    p.add_argument("--label", default="", help="同平台多账号时按标签指定账号")
     p.add_argument("--cookie", default="", help="临时指定 Cookie（会写进留档，注意分享时脱敏）")
     p.add_argument("--max-body", type=int, default=4000, help="每条留档最多保留多少字符响应体")
     p.set_defaults(func=cmd_probe)
@@ -204,13 +206,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="把任务点写回学习通（实验性；不加 --apply 只演练不发送）",
     )
     p.add_argument("--platform", default="chaoxing", help="平台 id，目前只支持 chaoxing")
+    p.add_argument("--label", default="", help="同平台多账号时按标签指定账号")
     p.add_argument("--apply", action="store_true", help="真的发出上报；不加则只演练")
-    p.add_argument("--paced", action="store_true", help="逐分钟上报（慢，但更像真的在看）")
+    p.add_argument(
+        "--browser",
+        action="store_true",
+        help="真实浏览器静音播放模式（基于 Playwright 驱动本机 Edge/Chrome，过严风控课最稳）",
+    )
+    p.add_argument(
+        "--headed",
+        action="store_true",
+        help="配合 --browser 使用：显示可见浏览器窗口（默认后台静默播放）",
+    )
+    p.add_argument("--paced", action="store_true", help="真实心跳上报（可与 -j 多路并发挂机配合）")
+    p.add_argument(
+        "--smart",
+        action="store_true",
+        help="智能模式：先 3 步递进快刷，若平台因时长校验未通过则自动降级为真实心跳挂机",
+    )
+    p.add_argument("--speed", type=float, default=1.0, help="真实心跳挂机速率（1.0 ~ 2.0，默认 1.0）")
     p.add_argument(
         "--ramp",
         action="store_true",
-        help="递进上报：把播放位置按 30%%/70%%/100%% 分三步发（每步间隔 --ramp-delay 秒）。"
-        "实测通过率远高于一次跳满，推荐用这个代替 --paced",
+        help="递进上报：把播放位置按 30%%/70%%/100%% 分三步发（每步间隔 --ramp-delay 秒）",
     )
     p.add_argument("--ramp-delay", type=float, default=1.5, help="递进上报每步之间的间隔秒数")
     p.add_argument("--limit", type=int, default=0, help="最多处理几个任务点，0 表示不限制")
@@ -234,7 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers",
         type=int,
         default=1,
-        help="并发上报的线程数，默认 1（串行）。4~8 一般就够，--paced 时强制串行",
+        help="并发上报的线程数（1~8），支持与 --paced / --smart 多路并发挂机",
     )
     p.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     p.set_defaults(func=cmd_writeback)
@@ -245,6 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="做章节测验（答案来自大模型或题库；不加 --apply 只清点不交卷）",
     )
     p.add_argument("--platform", default="chaoxing", help="平台 id，目前只支持 chaoxing")
+    p.add_argument("--label", default="", help="同平台多账号时按标签指定账号")
     p.add_argument("--apply", action="store_true", help="真的作答并交卷；不加则只清点")
     p.add_argument("--limit", type=int, default=0, help="最多处理几份测验，0 表示不限制")
     p.add_argument("--course", default="", help="只处理课名包含这段文字的课程")
@@ -269,6 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="刷章节学习次数（每轮要等 30 秒心跳；不加 --apply 只估算）",
     )
     p.add_argument("--platform", default="chaoxing", help="平台 id，目前只支持 chaoxing")
+    p.add_argument("--label", default="", help="同平台多账号时按标签指定账号")
     p.add_argument("--apply", action="store_true", help="真的去访问章节；不加则只估算耗时")
     p.add_argument("--times", type=int, default=1, help="每个章节刷几轮，默认 1")
     p.add_argument("--limit", type=int, default=0, help="最多处理几个章节，0 表示不限制")
@@ -882,8 +902,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
             ctx.log.info(f"可用的是：{', '.join(ids())}")
             ctx.log.info("跑 `studydash platforms` 看每个平台的状态说明。")
             return 1
-        cookie = args.cookie or _cookie_for(ctx, args.platform)
-        targets.append(AccountConfig(platform=args.platform, cookie=cookie))
+        cookie = args.cookie or _cookie_for(ctx, args.platform, label=_opt(args, "label"))
+        targets.append(AccountConfig(platform=args.platform, label=_opt(args, "label"), cookie=cookie))
     else:
         targets = ctx.config.enabled_accounts() or [
             AccountConfig(platform=m.id) for m in metas()
@@ -912,7 +932,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
 
         try:
             traces = provider.probe()
-        except Exception as exc:                            # noqa: BLE001
+        except Exception as exc:
             ctx.log.error(f"  探测失败：{type(exc).__name__}: {exc}")
             continue
 
@@ -974,15 +994,16 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.validate:
         problems: list[str] = []
         known = {m.id for m in metas()}
-        seen: set[str] = set()
+        seen: set[tuple[str, str]] = set()
         for account in ctx.config.accounts:
             if account.platform not in known:
                 problems.append(f"未知平台 {account.platform!r}（可用：{', '.join(sorted(known))}）")
-            if account.platform in seen:
-                problems.append(f"平台 {account.platform!r} 重复配置，只会用第一条")
-            seen.add(account.platform)
+            pair = (account.platform, account.label or "默认")
+            if pair in seen:
+                problems.append(f"平台 {account.platform!r} 下标签 {pair[1]!r} 重复配置")
+            seen.add(pair)
             meta = next((m for m in metas() if m.id == account.platform), None)
-            if meta and meta.auth == "cookie" and not account.cookie:
+            if meta and meta.auth == "cookie" and account.enabled and not account.cookie:
                 problems.append(f"{account.display}: 需要 Cookie 但没填")
         if problems:
             for problem in problems:
@@ -1051,13 +1072,10 @@ def cmd_writeback(args: argparse.Namespace) -> int:
         ctx.log.info(f"可用的是：{', '.join(ids())}")
         return 1
 
-    account = None
-    for item in ctx.config.accounts:
-        if item.platform == platform:
-            account = item
-            break
+    label = _opt(args, "label")
+    account = ctx.config.find_account(platform, label=label)
     if account is None:
-        ctx.log.error(f"配置里没有 {platform} 账号")
+        ctx.log.error(f"配置里没有 {platform}{f'（{label}）' if label else ''} 账号")
         ctx.log.info(f"先跑 `{PROG} init`，再把 Cookie 填进 config.json")
         return 1
     if not account.cookie.strip():
@@ -1068,11 +1086,15 @@ def cmd_writeback(args: argparse.Namespace) -> int:
         ctx.log.warn(f"{platform} 账号在配置里是 enabled=false，这次仍然按你的命令行执行")
 
     limit = int(getattr(args, "limit", 0) or 0)
+    browser_mode = _flag(args, "browser")
+    headless = not _flag(args, "headed")
     paced = _flag(args, "paced")
     ramp = _flag(args, "ramp")
+    smart = _flag(args, "smart")
+    speed = max(1.0, min(2.0, float(getattr(args, "speed", 1.0) or 1.0)))
     ramp_delay = float(getattr(args, "ramp_delay", 1.5) or 0.0)
     apply = _flag(args, "apply")
-    interval = float(getattr(args, "interval", 59.8) or 59.8)
+    interval = float(getattr(args, "interval", 61.0) or 61.0)
     needle = _opt(args, "course", "").strip()
     workers = max(1, int(getattr(args, "workers", 1) or 1))
     kinds = getattr(args, "kinds", None) or None
@@ -1082,8 +1104,16 @@ def cmd_writeback(args: argparse.Namespace) -> int:
     if paced and not apply:
         ctx.log.info("演练模式下 --paced 只影响预估次数，不会 sleep。")
 
-    ctx.log.step(f"读取 {platform} 课程与章节")
-    courses, _ = aggregate(ctx.config, log=ctx.log, only=[platform])
+    ctx.log.step(f"读取 {platform} 课程目录")
+    from .providers.chaoxing import ChaoxingProvider
+
+    try:
+        courses = ChaoxingProvider(account, ctx.settings(), log=ctx.log).fetch_course_list()
+    except ProviderError as exc:
+        ctx.log.error(str(exc))
+        if exc.hint:
+            ctx.log.info(exc.hint)
+        return 1
     if needle:
         kept = [c for c in courses if needle.lower() in (c.name or "").lower()]
         if not kept:
@@ -1104,6 +1134,7 @@ def cmd_writeback(args: argparse.Namespace) -> int:
         interval=interval,
         force=bool(getattr(args, "force", False)),
         ramp_delay=ramp_delay,
+        speed=speed,
     )
     if not writer.user_id:
         ctx.log.warn("Cookie 里没有 _uid，签名拼不出来，上报会全部被拒")
@@ -1116,9 +1147,38 @@ def cmd_writeback(args: argparse.Namespace) -> int:
         ctx.log.info(f"上报前的已完成任务点：{name} {done_n}/{total_n}")
 
     try:
-        results = writer.run(
-            courses, limit=limit, paced=paced, workers=workers, kinds=kinds, ramp=ramp
-        )
+        if browser_mode:
+            from .browser_play import MAX_BROWSER_TABS, ChaoxingBrowserPlayer
+
+            planned = writer.plan(courses, limit=limit, kinds=kinds)
+            media_todo = [pair for pair in planned if pair[1].kind in ("video", "audio")]
+            job_todo = [pair for pair in planned if pair[1].kind not in ("video", "audio")]
+            results = []
+            if job_todo:
+                results.extend(writer.run(courses, work=job_todo, workers=workers, kinds=kinds))
+            if media_todo:
+                player = ChaoxingBrowserPlayer(
+                    account,
+                    ctx.settings(),
+                    log=ctx.log,
+                    apply=apply,
+                    speed=speed,
+                    headless=headless,
+                    force=bool(getattr(args, "force", False)),
+                    writer=writer,
+                )
+                results.extend(player.run(media_todo, workers=min(MAX_BROWSER_TABS, workers)))
+        else:
+            results = writer.run(
+                courses,
+                limit=limit,
+                paced=paced,
+                workers=workers,
+                kinds=kinds,
+                ramp=ramp,
+                smart=smart,
+                speed=speed,
+            )
     except WritebackError as exc:
         ctx.log.error(str(exc))
         if exc.hint:
@@ -1152,7 +1212,7 @@ def cmd_writeback(args: argparse.Namespace) -> int:
 
     if mission_before:
         fresh: dict[str, dict[str, int]] = {}
-        for cid, (done_n, total_n) in mission_before.items():
+        for cid, (done_n, _total_n) in mission_before.items():
             now = writer.mission_counts(next(c for c in witness if str(c.id) == cid))
             if not now:
                 continue
@@ -1215,9 +1275,10 @@ def cmd_quiz(args: argparse.Namespace) -> int:
     if platform != "chaoxing":
         ctx.log.error(f"目前只支持 chaoxing，收到 {platform!r}")
         return 1
-    account = next((a for a in ctx.config.accounts if a.platform == platform), None)
+    label = _opt(args, "label")
+    account = ctx.config.find_account(platform, label=label)
     if account is None:
-        ctx.log.error(f"配置里没有 {platform} 账号")
+        ctx.log.error(f"配置里没有 {platform}{f'（{label}）' if label else ''} 账号")
         ctx.log.info(f"先跑 `{PROG} init`，再把 Cookie 填进 config.json")
         return 1
     if not account.cookie.strip():
@@ -1251,8 +1312,16 @@ def cmd_quiz(args: argparse.Namespace) -> int:
     elif engine == "llm":
         ctx.log.info(f"答案来自大模型：{ctx.config.llm.model or '默认模型'}")
 
-    ctx.log.step(f"读取 {platform} 课程与章节")
-    courses, _ = aggregate(ctx.config, log=ctx.log, only=[platform])
+    ctx.log.step(f"读取 {platform} 课程目录")
+    from .providers.chaoxing import ChaoxingProvider
+
+    try:
+        courses = ChaoxingProvider(account, ctx.settings(), log=ctx.log).fetch_course_list()
+    except ProviderError as exc:
+        ctx.log.error(str(exc))
+        if exc.hint:
+            ctx.log.info(exc.hint)
+        return 1
     if needle:
         kept = [c for c in courses if needle.lower() in (c.name or "").lower()]
         if not kept:
@@ -1323,9 +1392,10 @@ def cmd_learning(args: argparse.Namespace) -> int:
     if platform != "chaoxing":
         ctx.log.error(f"目前只支持 chaoxing，收到 {platform!r}")
         return 1
-    account = next((a for a in ctx.config.accounts if a.platform == platform), None)
+    label = _opt(args, "label")
+    account = ctx.config.find_account(platform, label=label)
     if account is None:
-        ctx.log.error(f"配置里没有 {platform} 账号")
+        ctx.log.error(f"配置里没有 {platform}{f'（{label}）' if label else ''} 账号")
         return 1
     if not account.cookie.strip():
         ctx.log.error(f"{platform} 账号的 Cookie 是空的")
@@ -1339,8 +1409,16 @@ def cmd_learning(args: argparse.Namespace) -> int:
     if not apply:
         ctx.log.warn("演练模式：不会访问章节。确认无误后加 --apply 才真的去刷。")
 
-    ctx.log.step(f"读取 {platform} 课程与章节")
-    courses, _ = aggregate(ctx.config, log=ctx.log, only=[platform])
+    ctx.log.step(f"读取 {platform} 课程目录")
+    from .providers.chaoxing import ChaoxingProvider
+
+    try:
+        courses = ChaoxingProvider(account, ctx.settings(), log=ctx.log).fetch_course_list()
+    except ProviderError as exc:
+        ctx.log.error(str(exc))
+        if exc.hint:
+            ctx.log.info(exc.hint)
+        return 1
     if needle:
         kept = [c for c in courses if needle.lower() in (c.name or "").lower()]
         if not kept:
@@ -1450,7 +1528,7 @@ def _quick_static(args: argparse.Namespace, ctx: Ctx) -> int:
         ctx.log.info("")
         ctx.log.info("浏览器没弹出？直接双击这个文件也能看：")
         ctx.log.info(f"  {path}")
-    except Exception as exc:                                # noqa: BLE001
+    except Exception as exc:
         _report_crash(exc, ctx.workspace)
         return 1
     finally:
@@ -1507,11 +1585,9 @@ def _print_summary(ctx: Ctx, payload: dict[str, Any]) -> None:
     ctx.log.info("")
 
 
-def _cookie_for(ctx: Ctx, platform: str) -> str:
-    for account in ctx.config.accounts:
-        if account.platform == platform:
-            return account.cookie
-    return ""
+def _cookie_for(ctx: Ctx, platform: str, *, label: str = "") -> str:
+    account = ctx.config.find_account(platform, label=label)
+    return account.cookie if account is not None else ""
 
 
 def _write_manual_template(ctx: Ctx, *, quiet: bool = False) -> None:
@@ -1587,7 +1663,7 @@ def _message_box(title: str, message: str) -> None:
         import ctypes
 
         ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)  # type: ignore[attr-defined]
-    except Exception:                                       # noqa: BLE001
+    except Exception:
         pass
 
 
@@ -1621,7 +1697,7 @@ def _setup_console() -> None:
                 # UTF-8 的码位是完整的，errors="replace" 只是为了兜住
                 # 上游塞进来的代理对之类脏东西，不影响正常输出。
                 target.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:                                       # noqa: BLE001
+    except Exception:
         # 拿不到控制台就算了：日志层本来就有 errors="replace" 兜底
         pass
 
@@ -1665,7 +1741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except SystemExit:
         raise
-    except Exception as exc:                                # noqa: BLE001
+    except Exception as exc:
         if getattr(args, "quiet", False):
             print(f"{PROG}: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1

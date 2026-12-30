@@ -1,4 +1,4 @@
-# 构建网页版前端：装依赖 → vite build → 产物落进 Python 包的静态目录。
+﻿# 构建网页版前端：装依赖 → vite build → 产物落进 Python 包的静态目录。
 #
 # 用法：
 #   pwsh -File tools\build_web.ps1               # 正常构建
@@ -22,6 +22,21 @@ if (-not (Test-Path (Join-Path $web 'package.json'))) {
 }
 if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
   throw 'PATH 里没有 npm。装 Node.js 18+ 再来：https://nodejs.org/'
+}
+
+# 版本号单一来源：src/studydash/__init__.py，自动同步进 web/package.json。
+$version = (Select-String -Path (Join-Path $root 'src\studydash\__init__.py') `
+            -Pattern '^__version__\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches.Groups[1].Value
+if ($version) {
+  $pkgPath = Join-Path $web 'package.json'
+  $pkgRaw = [System.IO.File]::ReadAllText($pkgPath, [System.Text.Encoding]::UTF8)
+  $updated = [regex]::Replace($pkgRaw, '("version"\s*:\s*)"[^"]+"', "`${1}`"$version`"", 1)
+  if ($updated -ne $pkgRaw) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($pkgPath, $updated, $utf8NoBom)
+    Write-Host "已同步前端版本号 -> $version"
+  }
 }
 
 Set-Location $web

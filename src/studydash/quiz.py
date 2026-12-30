@@ -84,6 +84,14 @@ _LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 #: 多选答案里用来切分的分隔符
 _SPLIT = re.compile(r"[\n、,，;；|/]+")
 
+#: 题干开头常见的题号、题型括号、分值括号（如「1【单选题】（5.0分）」）
+_RE_TITLE_INDEX = re.compile(r"^\s*\d+\s*[.、．)）]?\s*(?=[【\[（(])|^\s*\d+\s*[.、．)）]\s*")
+_RE_TITLE_KIND = re.compile(
+    r"^\s*[【\[（(]\s*(?:单选题|多选题|判断题|填空题|简答题|论述题|名词解释|完形填空|阅读理解|单选|多选|判断|填空|简答)\s*[】\]）)]\s*"
+)
+_RE_TITLE_SCORE = re.compile(r"^\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]\s*")
+_READONLY_MARKERS = ("我的答案", "正确答案", "待批阅", "已批阅", "重做", "得分")
+
 #: 交卷时带的头（平台会看 X-Requested-With 与 Origin）
 _SUBMIT_HEADERS = {
     "X-Requested-With": "XMLHttpRequest",
@@ -139,8 +147,25 @@ class QuizPage:
         """拼提交表单。``save_only`` 时 ``pyFlag="1"``（只存不交）。"""
         data = dict(self.fields)
         for question in self.questions:
-            data[f"answer{question.id}"] = answers.get(question.id, "")
+            val = answers.get(question.id, "")
+            data[f"answer{question.id}"] = val
             data[f"answertype{question.id}"] = question.type_code
+            if question.type_code == "2":
+                size_raw = data.get(f"tiankongsize{question.id}", "")
+                try:
+                    blanks = int(size_raw)
+                except (TypeError, ValueError):
+                    blanks = 0
+                if blanks >= 1:
+                    parts = (
+                        [p.strip() for p in _SPLIT.split(val) if p.strip()]
+                        if blanks > 1
+                        else ([val.strip()] if val.strip() else [])
+                    )
+                    for idx in range(1, blanks + 1):
+                        data[f"answerEditor{question.id}{idx}"] = (
+                            parts[idx - 1] if idx - 1 < len(parts) else ""
+                        )
         data["answerwqbid"] = ",".join(q.id for q in self.questions) + ","
         data["pyFlag"] = "1" if save_only else ""
         return data
@@ -181,7 +206,23 @@ def _clean_text(node: Node | None) -> str:
     return re.sub(r"[\r\t\n]+", "", node.all_text).strip()
 
 
-def _options_of(question_div: Node, html: str) -> list[tuple[str, str]]:
+def _clean_question_title(text: str) -> str:
+    """剥掉题干开头的题号、题型与分值标签（例如 ``1【单选题】（5.0分）``），保留纯净题面。"""
+    cleaned = (text or "").strip()
+    for _ in range(4):
+        before = cleaned
+        cleaned = _RE_TITLE_INDEX.sub("", cleaned)
+        cleaned = _RE_TITLE_KIND.sub("", cleaned)
+        cleaned = _RE_TITLE_SCORE.sub("", cleaned)
+        if cleaned == before:
+            break
+    return cleaned.strip() or (text or "").strip()
+
+
+def _options_of(
+    question_div: Node,
+    decode: Callable[[str], str],
+) -> list[tuple[str, str]]:
     ul = question_div.find("ul")
     if ul is None:
         return []
@@ -190,7 +231,7 @@ def _options_of(question_div: Node, html: str) -> list[tuple[str, str]]:
         letter = _LETTERS[index] if index < len(_LETTERS) else str(index + 1)
         # 平台把选项文字塞在 aria-label 里，回退到整段文本
         raw = str(li.attrs.get("aria-label") or "").strip() or _clean_text(li)
-        text = _decode(html, raw)
+        text = decode(raw)
         # 有的课程 aria-label 是「A 太湖石」（字母+空格），有的是「A、太湖石」
         text = re.sub(r"^[A-Z][\s、.．:：]{1,3}\s*", "", text).strip()
         if text.endswith("选择"):
@@ -199,18 +240,9 @@ def _options_of(question_div: Node, html: str) -> list[tuple[str, str]]:
     return out
 
 
-def _decode(html: str, text: str) -> str:
-    """字体重命名解密；没加密或解不开时原样返回。"""
-    if not text:
-        return ""
-    try:
-        return cxfont.decode_text(html, text)
-    except cxfont.FontDecodeError:
-        return text
-
-
 def parse_page(html: str) -> QuizPage:
-    """解析测验页：隐藏表单字段 + 全部题目（题干与选项都已解密）。"""
+    """解析测验页：隐藏表单字段 + 全部题目（题干与选项都已按整页全局双射解密）。"""
+    decode = cxfont.page_decoder(html)
     root = parse(html)
     page = QuizPage()
     form = root.find("form") or root
@@ -225,13 +257,14 @@ def parse_page(html: str) -> QuizPage:
             continue
         ti_mu = div.find("div", cls="TiMu")
         type_code = str((ti_mu.attrs.get("data") if ti_mu is not None else "") or "").strip()
-        title = _decode(html, _clean_text(div.find("div", cls="Zy_TItle")))
+        raw_title = decode(_clean_text(div.find("div", cls="Zy_TItle")))
+        title = _clean_question_title(raw_title)
         page.questions.append(
             Question(
                 id=qid,
                 type_code=type_code or "0",
                 title=title,
-                options=_options_of(div, html),
+                options=_options_of(div, decode),
             )
         )
     return page
@@ -372,7 +405,9 @@ class QuizRunner:
         tiku: Any = None,
         cover_rate: float = 0.8,
         max_pages: int = 20,
+        force: bool = False,
         sleep: Callable[[float], None] = time.sleep,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> None:
         self.account = account
         self.settings = settings or HttpSettings()
@@ -381,7 +416,9 @@ class QuizRunner:
         self.tiku = tiku
         self.cover_rate = max(0.0, min(1.0, float(cover_rate)))
         self.max_pages = max(1, int(max_pages))
+        self.force = bool(force)
         self.sleep = sleep
+        self._cancel_cb = check_cancelled
         self.user_id = ""
         self.http = HttpClient(
             cookie=account.cookie,
@@ -416,7 +453,10 @@ class QuizRunner:
 
     def chapters(self, course: Course) -> list[tuple[str, str]]:
         try:
-            return self.provider._chapters_of(course)
+            try:
+                return self.provider._chapters_of(course, only_pending=not self.force)
+            except TypeError:
+                return self.provider._chapters_of(course)
         except (HttpError, ProviderError) as exc:
             self._warn(f"  {course.name}: 章节读取失败 {exc}")
             return []
@@ -444,15 +484,38 @@ class QuizRunner:
             return None
         return data if isinstance(data, dict) else None
 
-    def iter_targets(self, course: Course) -> Iterator[QuizTarget]:
-        """列出这门课的章节测验（只读，不发任何写请求）。"""
+    def _check_cancelled(self) -> None:
+        if self._cancel_cb is not None:
+            self._cancel_cb()
+
+    def iter_targets(
+        self,
+        course: Course,
+        *,
+        knowledge_ids: Sequence[str] | None = None,
+    ) -> Iterator[QuizTarget]:
+        """列出这门课待做的章节测验（只读，不发任何写请求；默认自动跳过已完成测验）。"""
+        self._check_cancelled()
         clazz_id = str(course.extra.get("class_id", ""))
         cpi = str(course.extra.get("cpi", ""))
+        wanted_kids = {str(k).strip() for k in (knowledge_ids or []) if str(k).strip()}
         for knowledge_id, chapter_name in self.chapters(course):
+            kid_str = str(knowledge_id).strip()
+            if not kid_str:
+                continue
+            if wanted_kids and kid_str not in wanted_kids:
+                continue
+            self._check_cancelled()
+            seen_jobs: set[str] = set()
             for page in range(self.max_pages):
-                data = self._cards(course, knowledge_id, page)
+                self._check_cancelled()
+                data = self._cards(course, kid_str, page)
                 if data is None:
                     break
+                raw_cards = data.get("cards")
+                declared_pages = (
+                    len(raw_cards) if isinstance(raw_cards, list) and raw_cards else None
+                )
                 defaults = data.get("defaults")
                 if not isinstance(defaults, dict):
                     defaults = {}
@@ -460,11 +523,25 @@ class QuizRunner:
                 cpi = str(defaults.get("cpi") or cpi)
                 ktoken = str(defaults.get("ktoken") or "")
                 kid = str(defaults.get("knowledgeid") or knowledge_id)
+                had_work = False
+                new_on_page = 0
                 for node in _walk_cards(data):
                     if str(node.get("type") or "").lower() != "workid":
                         continue
                     jobid = str(node.get("jobid") or node.get("jobId") or "")
                     if not jobid:
+                        continue
+                    had_work = True
+                    if jobid in seen_jobs:
+                        continue
+                    seen_jobs.add(jobid)
+                    new_on_page += 1
+                    passed = (
+                        bool(node.get("isPassed"))
+                        or ("job" in node and not node.get("job"))
+                        or str(node.get("isSubmitted") or "").lower() in ("true", "1")
+                    )
+                    if passed and not self.force:
                         continue
                     prop = node.get("property") if isinstance(node.get("property"), dict) else {}
                     yield QuizTarget(
@@ -479,13 +556,38 @@ class QuizRunner:
                         chapter=chapter_name,
                         title=str(prop.get("title") or prop.get("name") or ""),
                     )
+                if declared_pages is not None and page + 1 >= declared_pages:
+                    break
+                if page > 0 and declared_pages is None and had_work and new_on_page == 0:
+                    break
 
-    def plan(self, courses: Sequence[Course], *, limit: int = 0) -> list[tuple[Course, QuizTarget]]:
+    def plan(
+        self,
+        courses: Sequence[Course],
+        *,
+        limit: int = 0,
+        job_ids: Sequence[str] | None = None,
+        knowledge_ids: Sequence[str] | None = None,
+    ) -> list[tuple[Course, QuizTarget]]:
         """清点所有章节测验，返回 ``[(course, target), …]``。"""
+        wanted_jobs = {str(j).strip() for j in (job_ids or []) if str(j).strip()}
         out: list[tuple[Course, QuizTarget]] = []
+        matched: set[str] = set()
         for course in courses:
-            for target in self.iter_targets(course):
+            self._check_cancelled()
+            try:
+                it = self.iter_targets(course, knowledge_ids=knowledge_ids)
+            except TypeError:
+                it = self.iter_targets(course)
+            for target in it:
+                self._check_cancelled()
+                if wanted_jobs and target.jobid not in wanted_jobs:
+                    continue
                 out.append((course, target))
+                if wanted_jobs:
+                    matched.add(target.jobid)
+                    if len(matched) >= len(wanted_jobs):
+                        return out
                 if limit and len(out) >= limit:
                     return out
         return out
@@ -516,6 +618,105 @@ class QuizRunner:
         return html or ""
 
     # -- 作答 --------------------------------------------------------------- #
+
+    def preview_solve(self, target: QuizTarget) -> dict[str, Any]:
+        """拉取测验页并用大模型/题库做只读试答预览，返回逐题答案与置信度（绝不交卷）。"""
+        html = self.fetch_page(target)
+        if not html:
+            return {
+                "status": "failed",
+                "reason": "取不到测验页（Cookie 过期或被拦）",
+                "total": 0,
+                "answered": 0,
+                "coverage": 0.0,
+                "would_submit": False,
+                "questions": [],
+            }
+        if "教师未创建完成该测验" in html:
+            return {
+                "status": "skipped",
+                "reason": "平台说「教师未创建完成该测验」",
+                "total": 0,
+                "answered": 0,
+                "coverage": 0.0,
+                "would_submit": False,
+                "questions": [],
+            }
+        page = parse_page(html)
+        if not page.questions:
+            if any(marker in html for marker in _READONLY_MARKERS):
+                return {
+                    "status": "skipped",
+                    "reason": "该测验已提交过（只读结果页）",
+                    "total": 0,
+                    "answered": 0,
+                    "coverage": 0.0,
+                    "would_submit": False,
+                    "questions": [],
+                }
+            return {
+                "status": "failed",
+                "reason": "页面上没有解析到题目",
+                "total": 0,
+                "answered": 0,
+                "coverage": 0.0,
+                "would_submit": False,
+                "questions": [],
+            }
+
+        items: list[dict[str, Any]] = []
+        hits = 0
+        for index, question in enumerate(page.questions):
+            raw_answer = ""
+            field_value = ""
+            confidence: float | None = None
+            note = ""
+            if self.tiku is not None:
+                if index and self.query_delay:
+                    self.sleep(self.query_delay)
+                reply = self._ask(question)
+                raw_answer = str(getattr(reply, "answer", "") or "")
+                conf_val = getattr(reply, "confidence", None)
+                if isinstance(conf_val, (int, float)):
+                    confidence = round(float(conf_val), 3)
+                note = str(getattr(reply, "message", "") or "")
+                if raw_answer:
+                    field_value = answer_to_field(question, raw_answer)
+                    if not field_value:
+                        note = f"答案「{raw_answer}」无法匹配到当前选项"
+            if field_value:
+                hits += 1
+            items.append(
+                {
+                    "id": question.id,
+                    "type": question.type_code,
+                    "type_label": question.type_label,
+                    "title": question.title,
+                    "options": [{"key": k, "text": t} for k, t in question.options],
+                    "answer": field_value,
+                    "raw_answer": raw_answer,
+                    "confidence": confidence,
+                    "matched": bool(field_value),
+                    "note": note,
+                }
+            )
+
+        total = len(page.questions)
+        coverage = hits / total if total else 0.0
+        would_submit = total > 0 and coverage >= self.cover_rate
+        return {
+            "status": "ready" if would_submit else "low_coverage",
+            "reason": (
+                f"答出 {hits}/{total} 题（{coverage:.0%}），达到交卷阈值（{self.cover_rate:.0%}）"
+                if would_submit
+                else f"答出 {hits}/{total} 题（{coverage:.0%}），低于交卷阈值（{self.cover_rate:.0%}），提交将只保存草稿"
+            ),
+            "total": total,
+            "answered": hits,
+            "coverage": round(coverage, 4),
+            "would_submit": would_submit,
+            "questions": items,
+        }
 
     def solve(self, target: QuizTarget) -> dict[str, Any]:
         """做一份测验。返回一行结果（结构同写回模块）。"""
@@ -553,9 +754,14 @@ class QuizRunner:
         page = parse_page(html)
         result["total"] = len(page.questions)
         if not page.questions:
+            if any(marker in html for marker in _READONLY_MARKERS):
+                result["ok"] = None
+                result["status"] = "skipped"
+                result["reason"] = "该测验已提交过（只读结果页），跳过"
+                return result
             result["ok"] = False
             result["status"] = "failed"
-            result["reason"] = "页面上没有解析到题目（可能已做过或页面结构变了）"
+            result["reason"] = "页面上没有解析到题目（页面结构变了或权限受限）"
             return result
 
         answers, hits = self._answers(page)

@@ -316,6 +316,30 @@ def test_both_task_types_are_requested_per_course():
     ]
 
 
+def test_courses_pagination_fetches_next_page_when_first_page_is_full():
+    """选课超过单页上限时必须自动翻页，不能只拿第一页把后面的课静默丢掉。"""
+    prov = provider()
+    pages = {
+        1: courses_payload(*(course(i, f"课{i}") for i in range(1, 101))),
+        2: courses_payload(course(101, "第101门课")),
+    }
+    seen_pages: list[int] = []
+
+    def fake_get_json(url, params=None, *, note=""):
+        if url == USER_RPC:
+            return {"status": 0, "login": "u"}
+        if url == COURSES_RPC:
+            p = int((params or {}).get("page", 1))
+            seen_pages.append(p)
+            return pages.get(p, courses_payload())
+        return EMPTY_SHIXUN if (params or {}).get("type") == TYPE_SHIXUN else EMPTY_SUBJECT
+
+    prov._get_json = fake_get_json  # type: ignore[method-assign]
+    got = prov.fetch()
+    assert len(got) == 101
+    assert seen_pages == [1, 2]
+
+
 def test_progress_sums_shixun_and_subject_work():
     prov = provider()
     wire(
@@ -523,7 +547,7 @@ class FakeHttp:
     """顶替 ``studydash.http.HttpClient``。"""
 
     reply: object = {}
-    last: "FakeHttp | None" = None
+    last: FakeHttp | None = None
 
     def __init__(self, **kwargs) -> None:
         self.kwargs = kwargs

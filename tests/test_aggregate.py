@@ -443,3 +443,94 @@ def test_filter_payload_tolerates_old_cards_without_a_key(config):
 
     assert filtered["courses"] == []
     assert filtered["hidden"][0]["name"] == payload["courses"][0]["name"]
+
+
+def test_filter_payload_hiding_one_term_keeps_other_term_assignments(recent, config):
+    """同一门课修两个学期（同 course_id、不同 term_id）：隐藏上学期时，绝不能把这学期的待办作业一起删掉。"""
+    old_term = make_course(
+        "c1",
+        name="高等数学",
+        platform="icourse163",
+        assignments=[
+            make_assignment(
+                "hw-old",
+                title="上学期期末测验",
+                platform="icourse163",
+                due=recent - timedelta(days=30),
+            )
+        ],
+    )
+    old_term.extra["term_id"] = "term-2025"
+
+    new_term = make_course(
+        "c1",
+        name="高等数学",
+        platform="icourse163",
+        assignments=[
+            make_assignment(
+                "hw-new",
+                title="本学期第一周作业",
+                platform="icourse163",
+                due=recent + timedelta(days=2),
+            )
+        ],
+    )
+    new_term.extra["term_id"] = "term-2026"
+
+    payload = build_payload([old_term, new_term], [], config)
+    filtered = filter_payload(payload, ["icourse163:c1:term-2025"])
+
+    assert [c["term_id"] for c in filtered["courses"]] == ["term-2026"]
+    assert [a["title"] for a in filtered["timeline"]] == ["本学期第一周作业"]
+    assert filtered["overview"]["pending"] == 1
+
+
+def test_ended_course_past_assignments_do_not_trigger_red_overdue_alarm(recent, config):
+    """已经结课的历史课程（extra.ended=True）里未做的旧测验不能全部标成红色 overdue 淹没当前待办。"""
+    ended_course = make_course(
+        "old-1",
+        name="去年公选课",
+        platform="icourse163",
+        assignments=[make_assignment("a-old", title="结课前小测", due=recent - timedelta(days=60))],
+    )
+    ended_course.extra["ended"] = True
+    payload = build_payload([ended_course], [], config)
+    assert payload["overview"]["overdue"] == 0
+
+
+def test_variant_b_course_with_remaining_task_points_is_not_100_percent_from_one_homework(config):
+    """变体 B 课程有 14 个未完成任务点，哪怕 1 份作业已完成，总进度也绝不能算成 100%（已全部完成）。"""
+    c = make_course(
+        "vb-1",
+        name="大学英语",
+        platform="chaoxing",
+        progress=[],
+        assignments=[make_assignment("hw-1", title="第一次作业", status="graded")],
+    )
+    c.extra["task_points_pending"] = 14
+    assert c.ratio < 1.0
+
+
+def test_aggregate_merges_chaoxing_stat_into_chaoxing_instead_of_doubling_courses():
+    """同时启用 chaoxing 与 chaoxing_stat 时，统计字段应合并到同一门超星课上，绝不能把 1 门课翻倍成 2 门。"""
+    c_main = make_course("111", name="数据结构", platform="chaoxing", progress=[Progress("任务点", 5, 10)])
+    c_stat = make_course("111", name="数据结构", platform="chaoxing_stat", progress=[Progress("视频时长", 120, 240)])
+    c_stat.extra.update({"stat2": True, "study_count": 19, "minutes_done": 120.0, "minutes_total": 240.0})
+
+    cfg = Config(
+        accounts=[
+            AccountConfig(platform="chaoxing", label="超星", cookie="x=1"),
+            AccountConfig(platform="chaoxing_stat", label="统计", cookie="x=1"),
+        ]
+    )
+    courses, _results = aggregate(
+        cfg,
+        providers={
+            "chaoxing": FakeProvider([c_main]),
+            "chaoxing_stat": FakeProvider([c_stat]),
+        },
+    )
+    assert len(courses) == 1
+    assert courses[0].platform == "chaoxing"
+    assert courses[0].extra["study_count"] == 19
+    assert courses[0].ratio == pytest.approx(0.5)

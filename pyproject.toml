@@ -49,6 +49,10 @@ web = [
     "fastapi>=0.115",
     "uvicorn>=0.34",
 ]
+# 真实浏览器播放（解决超星严风控课纯协议 isPassed=false 问题，复用本机 Edge/Chrome）。
+browser = [
+    "playwright>=1.48",
+]
 
 [project.scripts]
 studydash = "studydash.cli:main"
@@ -102,8 +106,11 @@ select = [
     "RUF", # ruff-specific
 ]
 ignore = [
-    "E501", # 行长交给 formatter
-    "B008", # 参数默认值里调用函数是 argparse 常见写法
+    "E501",   # 行长交给 formatter
+    "B008",   # 参数默认值里调用函数是 argparse 常见写法
+    "RUF001", # 中文界面与文案使用全角标点
+    "RUF002", # 中文文档字符串使用全角标点
+    "RUF003", # 中文注释使用全角标点
 ]
 
 [tool.ruff.lint.per-file-ignores]

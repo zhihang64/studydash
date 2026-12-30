@@ -27,12 +27,15 @@ DevTools 协议向浏览器要 Cookie（``Network.getAllCookies``）。浏览器
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import random
+import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,10 +44,10 @@ __all__ = [
     "CdpSession",
     "Launched",
     "browser_exe",
+    "cookies_via_cdp",
     "free_port",
     "launch",
     "wait_for_port",
-    "cookies_via_cdp",
 ]
 
 #: 唯一允许连接的主机。写死成常量，模块里不出现第二个主机名。
@@ -75,6 +78,11 @@ _EXE_CANDIDATES: dict[str, tuple[str, ...]] = {
         r"{ProgramFiles}\BraveSoftware\Brave-Browser\Application\brave.exe",
         r"{ProgramFiles(x86)}\BraveSoftware\Brave-Browser\Application\brave.exe",
     ),
+    "chromium": (
+        r"{LocalAppData}\Chromium\Application\chrome.exe",
+        r"{ProgramFiles}\Chromium\Application\chrome.exe",
+        r"{ProgramFiles(x86)}\Chromium\Application\chrome.exe",
+    ),
 }
 
 
@@ -96,6 +104,11 @@ def browser_exe(browser: str = "edge") -> Path:
         raise CdpError(f"STUDYDASH_BROWSER_EXE 指向的 {path} 不存在")
 
     key = (browser or "edge").strip().lower()
+    if key == "firefox":
+        raise CdpError(
+            "Firefox 不支持独立窗口调试端口登录；请改选 Edge 或 Chrome，"
+            "或取消勾选「另开独立窗口」直接读取已关闭的 Firefox 配置档。"
+        )
     templates = _EXE_CANDIDATES.get(key)
     if not templates:
         raise CdpError(f"不知道怎么启动 {browser!r}；支持：{'、'.join(sorted(_EXE_CANDIDATES))}")
@@ -103,8 +116,8 @@ def browser_exe(browser: str = "edge") -> Path:
     for tpl in templates:
         raw = tpl.format(
             **{
-                "ProgramFiles": os.environ.get("ProgramFiles", r"C:\Program Files"),
-                "ProgramFiles(x86)": os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                "ProgramFiles": os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+                "ProgramFiles(x86)": os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
                 "LocalAppData": os.environ.get("LOCALAPPDATA", ""),
             }
         )
@@ -183,7 +196,7 @@ def _http_get(port: int, path: str, *, timeout: float = 2.0) -> bytes:
                     if not block:
                         break
                     body += block
-            except (TimeoutError, socket.timeout):
+            except TimeoutError:
                 pass
             return _dechunk(body)
 
@@ -195,7 +208,7 @@ def _http_get(port: int, path: str, *, timeout: float = 2.0) -> bytes:
                     if not block:
                         break
                     body += block
-            except (TimeoutError, socket.timeout):
+            except TimeoutError:
                 pass
             return body
         while len(body) < length:
@@ -267,9 +280,10 @@ def _ws_open(port: int, path: str, *, timeout: float = 10.0) -> _Socket:
     )
     conn = _Socket(sock)
     head = conn.read_until(b"\r\n\r\n")
-    if b" 101" not in head.split(b"\r\n", 1)[0]:
+    first_line = head.split(b"\r\n", 1)[0]
+    if b" 101" not in first_line:
         sock.close()
-        raise CdpError(f"WebSocket 握手被拒绝：{head.split(b'\r\n', 1)[0].decode('latin-1')}")
+        raise CdpError(f"WebSocket 握手被拒绝：{first_line.decode('latin-1')}")
     return conn
 
 
@@ -373,10 +387,8 @@ class CdpSession:
             return message.get("result", {})
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self.conn.sock.close()
-        except OSError:
-            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -386,21 +398,32 @@ class CdpSession:
 class Launched:
     """一个我们启动的浏览器实例。"""
 
-    def __init__(self, proc: subprocess.Popen, port: int, profile_root: Path, exe: Path):
+    def __init__(
+        self,
+        proc: subprocess.Popen,
+        port: int,
+        profile_root: Path,
+        exe: Path,
+        *,
+        cleanup_profile: bool = False,
+    ):
         self.proc = proc
         self.port = port
         self.profile_root = profile_root
         self.exe = exe
+        self._cleanup_profile = cleanup_profile
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """关掉它。先好好说，不行再动手。"""
-        if self.proc.poll() is not None:
-            return
-        self.proc.terminate()
-        try:
-            self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        if self._cleanup_profile:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(self.profile_root, ignore_errors=True)
 
 
 def wait_for_port(port: int, *, timeout: float = 20.0) -> bool:
@@ -434,8 +457,10 @@ def launch(
     if os.name != "nt":
         raise CdpError("启动浏览器取会话目前只支持 Windows")
     exe = browser_exe(browser)
-    root = Path(profile_root) if profile_root else Path.home() / ".studydash" / "browser"
+    explicit_root = profile_root is not None
+    root = Path(profile_root) if explicit_root else Path.home() / ".studydash" / "browser"
     root.mkdir(parents=True, exist_ok=True)
+    is_temp_root = False
 
     last: str = ""
     for attempt in range(1, max(1, attempts) + 1):
@@ -452,7 +477,7 @@ def launch(
         ]
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if wait_for_port(chosen, timeout=wait):
-            return Launched(proc, chosen, root, exe)
+            return Launched(proc, chosen, root, exe, cleanup_profile=is_temp_root)
 
         exited = proc.poll()
         proc.terminate()
@@ -460,11 +485,18 @@ def launch(
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-        last = (
-            f"第 {attempt} 次：端口 {chosen} 没起来（浏览器{'已退出，返回码 %s' % exited if exited is not None else '还在跑'}）"
-        )
+        if is_temp_root:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(root, ignore_errors=True)
+            is_temp_root = False
+        exit_desc = f"已退出，返回码 {exited}" if exited is not None else "还在跑"
+        last = f"第 {attempt} 次：端口 {chosen} 没起来（浏览器{exit_desc}）"
         if port:
             break                                    # 用户指定了端口，不换
+        if exited is not None and not explicit_root:
+            # 默认配置档被上次残留的浏览器进程锁住导致秒退：下一轮换全新临时配置档目录，彻底避开 SingletonLock
+            root = Path(tempfile.mkdtemp(prefix="studydash-live-"))
+            is_temp_root = True
 
     raise CdpError(
         f"浏览器没能开成调试端口。\n"

@@ -30,27 +30,27 @@ from .http import HttpClient
 from .login import (
     LoginError,
     Session,
-    check as check_session,
 )
+from .login import check as check_session
 from .qrlogin import (
+    AJAX_HEADERS,
     BASE,
     LOGIN_URL,
     REFER,
-    AJAX_HEADERS,
-    session_cookie,
     hidden_value,
+    session_cookie,
 )
 
 __all__ = [
     "LOGIN_PATH",
     "TRANSFER_KEY",
-    "PasswordLoginError",
     "CaptchaRequired",
+    "PasswordLoginError",
     "TwoFactorRequired",
-    "fetch_form",
     "encrypt_password",
-    "submit",
+    "fetch_form",
     "login",
+    "submit",
 ]
 
 LOGIN_PATH = "/fanyalogin"

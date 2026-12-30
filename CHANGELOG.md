@@ -3,6 +3,60 @@
 本文件格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.3.0] - 2026-12-29
+
+### 新增（全栈架构与交互体验重构）
+
+- **真实浏览器播放模式（Playwright 驱动本机 Edge / Chrome）**：针对超星 2025/2026
+  严风控课纯 HTTP 协议直连 `/multimedia/log/a/` 容易只涨时长不判绿（`isPassed=false`）
+  的问题，新增可选模块 `browser_play.py`（核心依然零依赖，`pip install playwright` 即可复用
+  本机 Edge/Chrome 无需额外下载内核）。支持后台静默/可见窗口、最多 4 标签并发静音播放超星
+  官方播放器、实时监听 `isPassed=true` 与页面绿标、半秒响应取消，并同步升级协议层补齐
+  `attDurationEnc` / `videoFaceCaptureEnc` / `courseEngineInfo` 参数。
+- **单课工作台（3-Tab Workbench）**：将课程卡片右侧拥挤的黑盒小按钮彻底减负，点课程名或
+  「工作台」进入独立三标签工作区——① **任务点清单**（先只读扫描并明确标出可上报 / 已完成 /
+  人脸抓拍 / 平台死态，支持按章节精确勾选上报）；② **章节测验试答预览**（先让大模型/题库做
+  只读试答，查看逐题拟填答案、置信度与覆盖率后再决定提交）；③ **刷学习次数与本课执行历史**。
+- **真正 FIFO 后台任务队列与批量多选入队**：`TaskManager` 对 `writeback` / `quiz` /
+  `learning` 启用按类型 FIFO 排队执行（多门课连续提交不再 `409 busy` 拒单，排队项可一键秒移出），
+  新增 `POST /api/tasks/batch` 与课程页「批量入队」多选模式；任务快照透出非敏感 `meta`
+  （`course_id` / `course_name` 等），切页或刷新浏览器不再丢失任务归属。
+- **单门课快速刷新（1~2 秒）与后台定时自动同步**：新增 `POST /api/courses/refresh` 与
+  `services/sync.py` 局部合并引擎，只重抓目标单课并重算总览与时间线；设置页新增
+  「后台定时自动同步」（15/30/60/180 分钟），服务挂后台时自动保持看板最新。
+- **原地一键重登弹窗**：总览页失效账号红条与账号页每行均支持一键弹出预填平台与备注的重登窗口，
+  无需来回切页重选平台。
+- **本地 SQLite 零依赖存储层与统一 Service 层**：新增纯标准库 `db.py`（`data/studydash.db`）
+  持久化任务历史与单课章节扫描缓存（重启服务不丢历史、工作台秒开）；抽出 `services/` 公共层
+  统一编排；前端补齐 `Vitest` 核心 store 单测并接入 CI。
+
+### 修复
+
+- **安全脱敏与设置页密钥保留**：`Config.to_dict(redact=True)` 与 `studydash config` 补齐对
+  `llm.api_key` 的脱敏；网页「设置」保存或点「测试连接」时若未改动已保存的打码占位值
+  （`已配置（尾号 xxxx）`），不再误将磁盘上的 `llm.api_key` / `tiku.token` 清空，同时新增显式
+  「清除已保存的 Key / token」按钮。
+- **同平台多账号隔离与选号**：`Config.find_account(platform, label)` 优先选取已启用且有
+  Cookie 的账号，不再死取列表第一条已停用账号；`studydash config --validate` 改为按
+  `(platform, label)` 判重；网页账号页、CLI `probe` / `writeback` / `quiz` / `learning`
+  全面支持按 `--label` 定位同平台指定账号。
+- **超星知识卡片去重与完成态识别**：修复 `providers/chaoxing.py` 中 `_walk_cards` 同时递归
+  外层附件与内层 `property` 导致同一任务点重复产出 2~3 次且丢失 `jtoken` / `isPassed` 的问题；
+  `options.chapters=True` 抓取章节任务点时尊重 `isPassed` 与 `job=False` 完成态。
+- **单门课写操作快速定位**：对单门超星课执行上报任务点、测验答题或刷学习次数时，改走轻量课程列表
+  `fetch_course_list()`（1 次请求），不再触发全平台全量 `aggregate()`；跳过 `pending == 0`
+  的已完成章节与上锁空 ID 章节，并根据返回 `cards` 长度终止翻页，消除每章盲翻 20 页空卡片；
+  递进上报补齐真实播放器的 `isdrag` 状态演进（`3 → 0 → 4`）。
+- **章节测验答题与整页字体反爬消歧**：`cxfont.py` 按字体二进制 SHA1 缓存 TTF 解析，改为对整页
+  混淆字形做一次性全局双射消歧（消除逐题逐选项重复解析 TTF 与短串局部消歧串字问题）；`quiz.py`
+  跳过已完成测验、识别已交卷只读结果页标为 `skipped`、剥离题干题号与 `【单选题】（5.0分）`
+  前缀提高题库命中率、支持多空填空题 `answerEditor{id}{1..N}` 拆分提交，并在交卷后自动同步看板。
+- **刷学习次数兼容与快速取消**：`learning.py` 兼容 `//fystat-ans.chaoxing.com/...` 协议相对
+  `setlog` 地址；30 秒心跳等待改为 0.5 秒切片轮询取消信号，点取消可立即停下。
+- **多平台抓取与时间轴准确性**：修复超星跨年「已过期」作业年份被算到次年年底、以及带正数剩余时间跨年作业被算成去年的年份推断问题；识别已结课超星/头歌课程（`ended=True`），已结课课程的历史未交项不再标红刷屏逾期；修复变体 B 课程有已完成作业时进度虚算 100% 的问题；`filter_payload` 按 `course_key` 过滤，隐藏 MOOC 某一学期不再误删同课新学期的时间轴作业；同时启用 `chaoxing` 与 `chaoxing_stat` 时自动合并统计字段，不再使课程翻倍；MOOC 学期抓取与头歌课程任务抓取接入 `map_concurrent` 并发，头歌课程列表补齐多页拉取。
+- **登录会话合并、CDP 锁回退与前端反馈闭环**：扫码、密码、读浏览器配置档与独立窗口（CDP）登录统一合并跨子域会话 Cookie（超星各子域、MOOC `.icourse163.org` + `.163.com` 网易 URS）；独立窗口默认配置档被残留浏览器锁住秒退时自动回退全新临时目录重拉，独立窗口模式隐藏不支持的 Firefox；兑现「扫码/登录后自动同步课程并跳回总览」流程；课程卡补齐测验答题与刷次数的实时进度条、成败统计文案与准确的 Toast 告警级别。
+- **仓库配置与体检收口**：补齐 `config.schema.json`（消除 `$schema` 404）并更新 `config.example.json`；`studydash doctor` 仅在实际启用了 `unverified` 平台账号时才提示未验证警告；清理误提交的无关交接文档；CI 日常测试接入 `ruff check` 与前端 `vue-tsc` 类型检查。
+
 ## [3.2.0] - 2026-11-09
 
 ### 修复

@@ -14,10 +14,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
-__all__ = ["inject", "render", "PLACEHOLDER"]
+__all__ = ["PLACEHOLDER", "inject", "render"]
 
 #: 模板里的注入点。用大写长名字，避免和页面里其它东西撞。
 PLACEHOLDER = "__STUDYDASH_PAYLOAD__"

@@ -5,13 +5,16 @@
  * 兜底比功能重要：普通人打开页面看到白屏，唯一的结论是「这东西坏了」，
  * 不会想到去看控制台。所以这里任何一条路都保证屏幕上有一句人话。
  */
-import { computed, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 
+import TaskPanel from '@/components/TaskPanel.vue'
 import ToastStack from '@/components/ToastStack.vue'
 import { fatal } from '@/composables/useFatal'
 import { THEME_ICON, THEME_LABEL, cycleTheme, themeChoice } from '@/composables/useTheme'
 import { NAV } from '@/router'
+import { useAccountsStore } from '@/stores/accounts'
+import { useDashboardStore } from '@/stores/dashboard'
 import { useSessionStore } from '@/stores/session'
 import { useSettingsStore } from '@/stores/settings'
 import { useTasksStore } from '@/stores/tasks'
@@ -20,6 +23,8 @@ const route = useRoute()
 const session = useSessionStore()
 const tasks = useTasksStore()
 const settings = useSettingsStore()
+const dash = useDashboardStore()
+const accounts = useAccountsStore()
 
 const blocked = computed(() => session.notLaunched || session.authBroken || session.offline || !!fatal.value)
 
@@ -53,13 +58,24 @@ function reload(): void {
   window.location.reload()
 }
 
+function toggleTheme(): void {
+  const next = cycleTheme()
+  void settings.save({ ui: { theme: next } })
+}
+
 /** 每个导航项带上「这一页有事」的角标，省得用户靠点进去才发现。 */
-function badge(path: string): string {
-  if (path === '/' || path === '/timeline') {
-    const count = tasks.active.length
-    return count ? String(count) : ''
+function badge(path: string): { text: string; tone: 'danger' | 'warn' } | null {
+  if (path === '/timeline') {
+    const overdue = dash.overview?.overdue ?? 0
+    const urgent = dash.overview?.due_soon ?? 0
+    if (overdue > 0) return { text: String(overdue), tone: 'danger' }
+    if (urgent > 0) return { text: String(urgent), tone: 'warn' }
   }
-  return ''
+  if (path === '/accounts') {
+    const broken = accounts.broken.length
+    if (broken > 0) return { text: String(broken), tone: 'danger' }
+  }
+  return null
 }
 
 onMounted(() => {
@@ -68,6 +84,10 @@ onMounted(() => {
   // 主题偏好存在后端，而设置页可能一直不会被打开 —— 进来就认一次，
   // 否则换个浏览器会发现服务端存的深色不见了。
   void settings.loadTheme()
+})
+
+onBeforeUnmount(() => {
+  tasks.teardown()
 })
 
 // 「已运行」只在设置页露脸，没必要在别的页面也每 30 秒敲一次后端
@@ -88,9 +108,20 @@ watch(
       <h1 class="blocked__title">{{ blockedTitle }}</h1>
       <p class="blocked__body">{{ blockedBody }}</p>
       <p class="blocked__action">{{ blockedAction }}</p>
-      <button v-if="!session.notLaunched" type="button" class="btn btn--primary" @click="reload">
-        刷新页面
-      </button>
+      <div v-if="!session.notLaunched" class="row">
+        <button
+          v-if="session.offline && !session.authBroken && !fatal"
+          type="button"
+          class="btn btn--primary"
+          :disabled="session.checking"
+          @click="session.retry()"
+        >
+          {{ session.checking ? '正在重连…' : '重试连接' }}
+        </button>
+        <button type="button" class="btn" :class="{ 'btn--primary': !session.offline || session.authBroken || !!fatal }" @click="reload">
+          刷新页面
+        </button>
+      </div>
     </div>
   </div>
 
@@ -120,13 +151,19 @@ watch(
             <span class="nav__title">{{ item.title }}</span>
             <span class="nav__hint">{{ item.hint }}</span>
           </span>
-          <span v-if="badge(item.path)" class="nav__badge">{{ badge(item.path) }}</span>
+          <span
+            v-if="badge(item.path)"
+            class="nav__badge"
+            :class="`nav__badge--${badge(item.path)!.tone}`"
+          >
+            {{ badge(item.path)!.text }}
+          </span>
         </RouterLink>
       </nav>
 
       <footer class="side__foot">
         <p class="side__note">
-          默认不会改动你在学校的任何数据。唯一例外是课程卡上的「上报任务点」——要点两下确认才会真的提交。
+          默认只读同步；课程卡上的上报任务点、测验答题与刷学习次数均需二次确认才会发出写请求。
         </p>
         <p class="side__meta mono">v{{ session.version || session.bootVersion || '—' }}</p>
       </footer>
@@ -137,15 +174,28 @@ watch(
         <h1 class="top__title">{{ pageTitle }}</h1>
 
         <div class="top__tools">
-          <span v-if="tasks.active.length" class="pill pill--warn top__busy">
-            {{ tasks.active.length }} 个任务在跑
-          </span>
+          <button
+            type="button"
+            class="btn btn--sm"
+            :class="tasks.active.length ? 'top__busy' : 'btn--ghost'"
+            :aria-expanded="tasks.panelOpen"
+            aria-label="打开任务进度抽屉"
+            @click="tasks.togglePanel()"
+          >
+            <template v-if="tasks.active.length">
+              <span class="top__dot" aria-hidden="true" />
+              {{ tasks.active.length }} 个任务在跑
+            </template>
+            <template v-else>
+              任务<span v-if="tasks.records.length" class="top__count">{{ tasks.records.length }}</span>
+            </template>
+          </button>
           <button
             type="button"
             class="btn btn--ghost btn--sm"
             :title="`主题：${THEME_LABEL[themeChoice]}（点击切换）`"
             :aria-label="`当前主题 ${THEME_LABEL[themeChoice]}，点击切换`"
-            @click="cycleTheme()"
+            @click="toggleTheme()"
           >
             <span aria-hidden="true">{{ THEME_ICON[themeChoice] }}</span>
           </button>
@@ -162,6 +212,7 @@ watch(
       </main>
     </div>
 
+    <TaskPanel :open="tasks.panelOpen" @close="tasks.closePanel()" />
     <ToastStack />
   </div>
 </template>
@@ -174,7 +225,7 @@ watch(
   place-items: center;
   min-height: 100vh;
   padding: var(--s-5);
-  background: var(--canvas);
+  background: var(--bg);
 }
 
 .blocked__card {
@@ -183,7 +234,7 @@ watch(
   border: 1px solid var(--border);
   border-radius: var(--r-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-2);
 }
 
 .blocked__mark {
@@ -362,6 +413,10 @@ watch(
   font-weight: 700;
 }
 
+.nav__badge--danger {
+  background: var(--danger);
+}
+
 .side__foot {
   border-top: 1px solid var(--border-subtle);
   padding-top: var(--s-4);
@@ -400,7 +455,7 @@ watch(
   /* 原来这里是半透明 + backdrop-filter: blur(8px)。模糊每一帧都要重算，
    * 内容一滚就跟着重绘，在 Windows 上是肉眼可见的掉帧。改成实色之后滚动是顺的，
    * 视觉上几乎看不出差别。 */
-  background: var(--canvas);
+  background: var(--bg);
 }
 
 .top__title {
@@ -415,7 +470,43 @@ watch(
 }
 
 .top__busy {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
   font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.top__busy:hover:not(:disabled) {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.top__dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 999px;
+  background: var(--warn);
+  animation: top-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes top-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.top__count {
+  padding: 0 0.38rem;
+  border-radius: var(--r-full);
+  background: var(--surface-3);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .main {

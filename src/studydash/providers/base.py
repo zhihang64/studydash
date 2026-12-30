@@ -18,31 +18,32 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Iterable, Mapping, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 from ..http import DEFAULT_UA, HttpClient, HttpTrace
 from ..log import Log
-from ..model import Course, Account, iso, now
+from ..model import Account, Course, now
 
 __all__ = [
-    "ProviderMeta",
+    "FETCH_WORKERS_MAX",
+    "FETCH_WORKERS_MIN",
+    "LOGIN_PAGE_SIGNATURES",
+    "PROVIDER_STATUSES",
+    "REGISTRY",
+    "STATUS_LABEL",
     "AccountConfig",
+    "AuthError",
     "HttpSettings",
     "Provider",
     "ProviderError",
-    "AuthError",
+    "ProviderMeta",
     "RedirectedError",
-    "PROVIDER_STATUSES",
-    "STATUS_LABEL",
-    "LOGIN_PAGE_SIGNATURES",
     "login_page_evidence",
-    "REGISTRY",
-    "register",
-    "FETCH_WORKERS_MIN",
-    "FETCH_WORKERS_MAX",
     "map_concurrent",
+    "register",
 ]
 
 #: 判定「这是登录页」的结构证据：同一组里的特征**同时**出现才算命中。
@@ -95,10 +96,10 @@ STATUS_LABEL = {
 #: platform id -> Provider 子类。放在 base 里，而不是 ``__init__``：
 #: 适配器模块要 ``from .base import register``，如果注册表在包 ``__init__``
 #: 里就会形成「包 → 适配器 → 包」的循环导入。
-REGISTRY: dict[str, type["Provider"]] = {}
+REGISTRY: dict[str, type[Provider]] = {}
 
 
-def register(cls: type["Provider"]) -> type["Provider"]:
+def register(cls: type[Provider]) -> type[Provider]:
     """类装饰器：把适配器登记进注册表。"""
     meta = getattr(cls, "meta", None)
     if meta is None or not getattr(meta, "id", ""):
@@ -297,7 +298,7 @@ class HttpSettings:
         self.fetch_workers = _clamp_workers(int(self.fetch_workers or 1))
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any] | None) -> "HttpSettings":
+    def from_dict(cls, data: Mapping[str, Any] | None) -> HttpSettings:
         data = dict(data or {})
         return cls(
             timeout=_as_float(data.get("timeout"), 8.0),
@@ -337,7 +338,7 @@ class AccountConfig:
         data: Mapping[str, Any] | str,
         *,
         default_platform: str = "",
-    ) -> "AccountConfig":
+    ) -> AccountConfig:
         # 允许把一条账号写成裸字符串："accounts": ["chaoxing"]
         if isinstance(data, str):
             return cls(platform=data.strip() or default_platform)
@@ -545,7 +546,7 @@ class Provider(ABC):
                     self.http.post_query(url, data, note=note)
                 else:
                     self.http.get(url, note=note)
-            except Exception as exc:                       # noqa: BLE001 - probe 就是要吃到所有错
+            except Exception as exc:
                 self.log.warn(f"  {note} 失败: {exc}")
         return self.http.trace
 

@@ -56,7 +56,7 @@ def png_of_matrix(matrix: list[list[bool]], *, scale: int = 4, quiet: int = 4,
     """把模块矩阵画成 PNG（默认 1 位灰度，和超星自己发的那种一样）。"""
     n = len(matrix)
     side = (n + quiet * 2) * scale
-    dark = 0 if depth == 1 else 0
+    dark = 0
     light = 1 if depth == 1 else 255
     rows = [[light] * side for _ in range(side)]
     for r in range(n):
@@ -215,7 +215,7 @@ def test_color_resets_attributes_at_line_end() -> None:
 def test_invert_flips_every_module() -> None:
     matrix = sample_matrix(21, seed=3)
     rows = parse_plain(qr.render_matrix(matrix, margin=0, color=False, invert=True))
-    top, bottom, left, right = _ink_box(rows)
+    top, _bottom, left, _right = _ink_box(rows)
     for r in range(21):
         for c in range(21):
             assert rows[top + r][left + c] is not matrix[r][c]

@@ -13,7 +13,7 @@
  * 判定标准、签名算法、地址白名单全部在后端 ``writeback.py`` 里，
  * 这里只负责收集参数和显示结果，不做任何自己的判断。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { toast } from '@/composables/useToast'
 import { useAccountsStore } from '@/stores/accounts'
@@ -22,7 +22,7 @@ import { useTasksStore } from '@/stores/tasks'
 import NoteBanner from './NoteBanner.vue'
 import ProgressBar from './ProgressBar.vue'
 
-defineProps<{ open: boolean }>()
+const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 
 const tasks = useTasksStore()
@@ -44,25 +44,35 @@ const kindScope = ref<keyof typeof KIND_SCOPES>('all')
 
 /** 真的上报。默认关——演练才是默认动作。 */
 const apply = ref(false)
-/** 逐分钟上报。关掉就是一口气补齐。 */
-const paced = ref(false)
-/** 递进上报：30% → 70% → 100% 分三步发。实测通过率远高于一次跳满，默认开。 */
-const ramp = ref(true)
+/** 上报策略：默认 browser（真实浏览器静音播放，过严风控课最稳）。 */
+const mode = ref<'browser' | 'paced' | 'smart' | 'ramp'>('browser')
+/** 真实浏览器是否后台静默播放（默认开；关掉会弹出可见 Edge/Chrome 窗口）。 */
+const headless = ref(true)
+/** 播放/心跳速率（1.0x 原速最稳）。 */
+const speed = ref(1)
+/** 闯关课自动重扫解锁下一章。 */
+const autoUnlock = ref(true)
 /** 0 = 不限。 */
 const limit = ref(0)
-/** 逐分钟模式下的间隔秒数，后端默认 59.8。 */
-const interval = ref(59.8)
+/** 真实心跳模式下的单段基准秒数，默认 61.0 秒（略大于 60 秒步长避免触发超速判定）。 */
+const interval = ref(61.0)
 /** 课程名模糊过滤，空 = 全部。 */
 const course = ref('')
-/** 并发线程数。1 = 一条一条来（老行为）。 */
-const workers = ref(1)
+/** 并发路数。真实浏览器默认 2 标签并发。 */
+const workers = ref(2)
+/** 多超星账号时可选具体账号标签，空 = 自动挑首个已启用账号。 */
+const accountLabel = ref('')
 
 /** 点了「真的上报」之后要先过这一关。 */
 const confirming = ref(false)
+let confirmTimer = 0
 
 const taskId = ref('')
 
-const canRun = computed(() => accounts.has('chaoxing'))
+const chaoxingAccounts = computed(() =>
+  accounts.items.filter((a) => a.platform === 'chaoxing' && a.enabled),
+)
+const canRun = computed(() => chaoxingAccounts.value.length > 0 || accounts.has('chaoxing'))
 
 const tracked = computed(() => (taskId.value ? tasks.find(taskId.value) : undefined))
 const task = computed(() => tracked.value?.task ?? null)
@@ -77,6 +87,15 @@ const running = computed(() => {
 const finished = computed(() => {
   const t = task.value
   return !!t && (t.state === 'done' || t.state === 'failed' || t.state === 'cancelled')
+})
+
+const statusPillClass = computed(() => {
+  const t = task.value
+  if (!t || running.value) return 'pill--accent'
+  if (t.state === 'failed') return 'pill--danger'
+  if (t.state === 'cancelled') return 'pill--neutral'
+  if ((counts.value.failed ?? 0) > 0) return 'pill--warn'
+  return 'pill--ok'
 })
 
 interface Counts {
@@ -109,8 +128,9 @@ const targets = computed<TargetRow[]>(() => {
   return Array.isArray(raw) ? (raw as TargetRow[]).slice(0, 40) : []
 })
 
-/** 默认值跟着「逐分钟」走：不逐分钟时把间隔藏起来，免得让人以为它有用。 */
-const showInterval = computed(() => paced.value)
+/** 真实浏览器/心跳/智能模式下展示倍速，协议心跳模式额外展示间隔配置。 */
+const showSpeed = computed(() => mode.value !== 'ramp')
+const showInterval = computed(() => mode.value === 'paced' || mode.value === 'smart')
 
 function start(): void {
   if (!canRun.value) {
@@ -129,14 +149,17 @@ function start(): void {
 async function submit(): Promise<void> {
   const created = await tasks.start('writeback', {
     platform: 'chaoxing',
+    ...(accountLabel.value ? { label: accountLabel.value } : {}),
     apply: apply.value,
-    paced: paced.value,
-    ramp: paced.value ? false : ramp.value,
+    mode: mode.value,
+    speed: speed.value,
+    headless: headless.value,
+    auto_unlock: autoUnlock.value,
     limit: limit.value > 0 ? limit.value : 0,
     interval: interval.value,
     course: course.value.trim(),
     kinds: [...(KIND_SCOPES[kindScope.value] ?? [])],
-    workers: paced.value ? 1 : Math.max(1, Math.min(8, Number(workers.value) || 1)),
+    workers: Math.max(1, Math.min(8, Number(workers.value) || 1)),
   })
   if (created) taskId.value = created.id
 }
@@ -147,20 +170,47 @@ function cancel(): void {
 
 function close(): void {
   confirming.value = false
+  window.clearTimeout(confirmTimer)
+  // 任务已经结束时忘掉上一轮结果，下次打开面板是干净的；还在跑则保留 id 方便随时点回来继续看。
+  if (!running.value) taskId.value = ''
   emit('close')
 }
 
-/** 面板一关就忘掉上一轮结果，下次打开是干净的。 */
+function onKeydown(event: KeyboardEvent): void {
+  if (props.open && event.key === 'Escape') close()
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      window.addEventListener('keydown', onKeydown)
+      // 若后台已有上报任务在跑，打开面板时直接接回它的实时进度。
+      const activeWb = tasks.active.find((t) => t.kind === 'writeback')
+      if (activeWb) taskId.value = activeWb.id
+    } else {
+      window.removeEventListener('keydown', onKeydown)
+    }
+  },
+  { immediate: true },
+)
+
 watch(
   () => confirming.value,
   (value) => {
+    window.clearTimeout(confirmTimer)
     if (!value) return
-    // 三秒内没确认就自己收回去，避免确认按钮一直亮着被误点。
-    window.setTimeout(() => {
+    // 8 秒内没确认就自己收回去，避免确认按钮一直亮着被误点。
+    confirmTimer = window.setTimeout(() => {
       confirming.value = false
     }, 8000)
   },
 )
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  window.clearTimeout(confirmTimer)
+})
 </script>
 
 <template>
@@ -191,31 +241,60 @@ watch(
         <fieldset class="wb__group" :disabled="running">
           <legend class="label">怎么跑</legend>
 
-          <label class="wb__check">
-            <input v-model="paced" type="checkbox" />
+          <label class="field">
+            <span class="label">上报策略</span>
+            <select v-model="mode" class="input">
+              <option value="browser">真实浏览器播放（推荐最稳：驱动本机 Edge/Chrome 静音播放官方播放器）</option>
+              <option value="paced">纯协议心跳挂机（无需浏览器，部分严风控课可能只涨时长不判绿）</option>
+              <option value="smart">协议智能降级（先递进快刷再心跳，高风险：严校验课可能打标锁定）</option>
+              <option value="ramp">协议仅递进快刷（30% → 70% → 100%，数秒跳满，高风险）</option>
+            </select>
+          </label>
+
+          <label v-if="mode === 'browser'" class="wb__check">
+            <input v-model="headless" type="checkbox" />
             <span>
-              逐分钟上报
-              <em class="wb__em">一分钟推一次进度，像真的在放。慢，但更像正常观看。</em>
+              后台静默播放（不弹出浏览器窗口）
+              <em class="wb__em">取消勾选会弹出真实 Edge/Chrome 窗口，方便观察播放进度或手动完成验证码/人脸校验。</em>
             </span>
           </label>
 
           <label class="wb__check">
-            <input v-model="ramp" type="checkbox" :disabled="paced" />
+            <input v-model="autoUnlock" type="checkbox" />
             <span>
-              递进上报
-              <em class="wb__em">
-                播放位置按 30% → 70% → 100% 分三步发，每步等 1.5 秒。一次性跳满实测大多不被平台认，分步才记通过。
-              </em>
+              闯关课自动重扫解锁后续章节
+              <em class="wb__em">当前章节任务点完成后自动重拉章节树，继续推进新解锁章节（最多 5 轮）。</em>
             </span>
           </label>
 
-          <label v-if="showInterval" class="field">
-            <span class="label">间隔秒数</span>
-            <input v-model.number="interval" class="input" type="number" min="1" max="600" step="0.1" />
-            <span class="help">留在 59.8 就好，动它只是为了迁就慢网络。</span>
-          </label>
+          <div v-if="showSpeed" class="wb__grid">
+            <label class="field">
+              <span class="label">播放 / 挂机倍速</span>
+              <select v-model.number="speed" class="input">
+                <option :value="1">1.0x 原速（推荐最稳，不触发超速丢弃）</option>
+                <option :value="1.5">1.5x（部分严校验课可能不认）</option>
+                <option :value="2">2.0x（仅宽松课适用）</option>
+              </select>
+            </label>
+            <label v-if="showInterval" class="field">
+              <span class="label">心跳基准间隔（秒）</span>
+              <input v-model.number="interval" class="input" type="number" min="15" max="120" step="0.1" />
+              <span class="help">默认 61.0 秒（严格大于 60 秒上报步长，防止触发服务端超速校验）。</span>
+            </label>
+          </div>
 
           <div class="wb__grid">
+            <label v-if="chaoxingAccounts.length > 1" class="field">
+              <span class="label">学习通账号</span>
+              <select v-model="accountLabel" class="input">
+                <option value="">默认（首个已启用账号）</option>
+                <option v-for="acc in chaoxingAccounts" :key="acc.label || '默认'" :value="acc.label || '默认'">
+                  {{ acc.label || '默认' }}
+                </option>
+              </select>
+              <span class="help">同平台绑了多个账号时指定给哪一个上报。</span>
+            </label>
+
             <label class="field">
               <span class="label">范围</span>
               <select v-model="kindScope" class="input">
@@ -243,7 +322,7 @@ watch(
             </label>
 
             <label class="field">
-              <span class="label">并发数</span>
+              <span class="label">并发路数</span>
               <input
                 v-model.number="workers"
                 class="input"
@@ -251,11 +330,9 @@ watch(
                 min="1"
                 max="8"
                 step="1"
-                :disabled="paced"
               />
               <span class="help">
-                1 = 一条一条发。调到 4 能快几倍，但请求会同时打出去。
-                <template v-if="paced">逐分钟模式下只能 1。</template>
+                同时挂机推进几个任务点（1~8）。真实心跳模式下开 4 路并发可直接将总挂机耗时压到四分之一。
               </span>
             </label>
           </div>
@@ -297,16 +374,24 @@ watch(
             等等，我再看看
           </button>
 
-          <button v-if="running" type="button" class="btn btn--danger" @click="cancel">取消</button>
+          <button
+            v-if="running"
+            type="button"
+            class="btn btn--danger"
+            :disabled="task?.cancel_requested"
+            @click="cancel"
+          >
+            {{ task?.cancel_requested ? '取消中…' : '取消' }}
+          </button>
         </div>
 
         <!-- ---------- 跑起来了 ---------- -->
         <div v-if="task" class="wb__run">
           <div class="wb__runhead">
-            <span class="pill" :class="running ? 'pill--accent' : finished ? 'pill--ok' : 'pill--neutral'">
-              {{ apply ? '上报' : '演练' }}{{ paced ? ' · 逐分钟' : '' }}{{ !paced && ramp ? ' · 递进' : '' }}{{ workers > 1 && !paced ? ` · ${workers} 并发` : '' }}
+            <span class="pill" :class="statusPillClass">
+              {{ task.state === 'cancelled' ? '已取消' : task.state === 'failed' ? '失败' : (apply ? '上报' : '演练') }}{{ mode === 'smart' ? ' · 智能' : mode === 'paced' ? ' · 真实心跳' : ' · 递进' }}{{ mode !== 'ramp' ? ` · ${speed}x` : '' }}{{ workers > 1 ? ` · ${workers} 并发` : '' }}
             </span>
-            <span class="wb__msg">{{ task.message || '正在准备…' }}</span>
+            <span class="wb__msg">{{ task.cancel_requested && running ? '正在取消，等待当前步骤停下…' : (task.message || '正在准备…') }}</span>
           </div>
           <ProgressBar v-if="running" :ratio="task.progress" size="sm" />
 

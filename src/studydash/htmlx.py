@@ -17,10 +17,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from html.parser import HTMLParser
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any
 
-__all__ = ["Node", "parse", "parse_fragment", "regex_first", "regex_all", "strip_tags"]
+__all__ = ["Node", "parse", "parse_fragment", "regex_all", "regex_first", "strip_tags"]
 
 #: HTML 自闭合标签，不压栈
 VOID_TAGS = frozenset(
@@ -36,13 +37,13 @@ _WS = re.compile(r"\s+")
 class Node:
     """一个 HTML 元素。"""
 
-    __slots__ = ("tag", "attrs", "children", "parent", "_text", "index")
+    __slots__ = ("_text", "attrs", "children", "index", "parent", "tag")
 
     def __init__(
         self,
         tag: str,
         attrs: dict[str, str] | None = None,
-        parent: "Node | None" = None,
+        parent: Node | None = None,
     ) -> None:
         self.tag = tag.lower()
         self.attrs: dict[str, str] = attrs or {}
@@ -100,13 +101,13 @@ class Node:
 
     # -- 遍历 -------------------------------------------------------------- #
 
-    def iter_nodes(self) -> Iterator["Node"]:
+    def iter_nodes(self) -> Iterator[Node]:
         """先序遍历所有后代（不含自己）。"""
         for child in self.children:
             yield child
             yield from child.iter_nodes()
 
-    def ancestors(self) -> Iterator["Node"]:
+    def ancestors(self) -> Iterator[Node]:
         node = self.parent
         while node is not None:
             yield node
@@ -145,9 +146,9 @@ class Node:
         self,
         tag: str | Iterable[str] | None = None,
         cls: str | None = None,
-        id: str | None = None,          # noqa: A002 - 与 HTML 属性同名更直观
+        id: str | None = None,
         **attrs: Any,
-    ) -> list["Node"]:
+    ) -> list[Node]:
         """找所有匹配的后代。``id`` 与 ``attrs`` 里的键都是 HTML 属性名。"""
         return [
             node
@@ -159,9 +160,9 @@ class Node:
         self,
         tag: str | Iterable[str] | None = None,
         cls: str | None = None,
-        id: str | None = None,          # noqa: A002
+        id: str | None = None,
         **attrs: Any,
-    ) -> "Node | None":
+    ) -> Node | None:
         """找第一个匹配的后代。"""
         for node in self.iter_nodes():
             if node._matches(tag, cls, id, attrs):
@@ -172,7 +173,7 @@ class Node:
         self,
         tag: str | Iterable[str] | None = None,
         cls: str | None = None,
-        id: str | None = None,          # noqa: A002
+        id: str | None = None,
         default: str = "",
         **attrs: Any,
     ) -> str:
@@ -184,7 +185,7 @@ class Node:
         attr: str,
         tag: str | Iterable[str] | None = None,
         cls: str | None = None,
-        id: str | None = None,          # noqa: A002
+        id: str | None = None,
         default: str = "",
         **attrs: Any,
     ) -> str:
@@ -193,7 +194,7 @@ class Node:
             return default
         return node.attrs.get(attr.lower(), default) or default
 
-    def children_by_tag(self, tag: str) -> list["Node"]:
+    def children_by_tag(self, tag: str) -> list[Node]:
         tag = tag.lower()
         return [c for c in self.children if c.tag == tag]
 

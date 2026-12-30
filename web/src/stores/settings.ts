@@ -57,6 +57,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const configPath = computed(() => view.value?.config_path ?? '')
   const home = computed(() => view.value?.home ?? '')
   const alertDays = computed(() => view.value?.ui?.alert_days ?? 3)
+  const autoSyncMinutes = computed(() => view.value?.ui?.auto_sync_minutes ?? 0)
 
   const failedChecks = computed(() => checks.value.filter((c) => c.level === 'fail'))
   const warnedChecks = computed(() => checks.value.filter((c) => c.level === 'warn'))
@@ -133,6 +134,7 @@ export const useSettingsStore = defineStore('settings', () => {
     configPath,
     home,
     alertDays,
+    autoSyncMinutes,
     failedChecks,
     warnedChecks,
     healthy,

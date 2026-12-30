@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from ...providers import AccountConfig, discover, ids
 from ..errors import ApiError
 from ..state import AppState
-from .deps import account_view, get_state, _last_status
+from .deps import _last_status, account_view, get_state
 
 router = APIRouter(prefix="/api", tags=["accounts"])
 

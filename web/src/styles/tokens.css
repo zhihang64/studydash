@@ -33,6 +33,7 @@
 
   /* ---------- 主色 ---------- */
   --accent: #4f46e5;
+  --accent-2: #7c3aed;
   --accent-hover: #4338ca;
   --accent-active: #3730a3;
   --accent-soft: #eef1ff;
@@ -146,6 +147,7 @@ html[data-theme="dark"] {
   --text-on-accent: #0a1020;
 
   --accent: #8b93fb;
+  --accent-2: #a78bfa;
   --accent-hover: #a5abfd;
   --accent-active: #bcc0fe;
   --accent-soft: #1c2450;

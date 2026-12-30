@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from studydash.http import validate_query_endpoints
 from studydash.providers import (
     REGISTRY,
     AccountConfig,
@@ -23,7 +24,6 @@ from studydash.providers import (
     metas,
     register,
 )
-from studydash.http import validate_query_endpoints
 
 BUILTIN = {
     "chaoxing",
@@ -178,7 +178,7 @@ def test_no_provider_accepts_a_password():
     for platform in ids():
         cls = get(platform)
         assert cls.meta.auth in {"cookie", "none"}, f"{platform} 的 auth 不是 cookie/none"
-        for name, param in inspect.signature(cls.__init__).parameters.items():
+        for name in inspect.signature(cls.__init__).parameters:
             assert "password" not in name.lower(), f"{platform}.__init__ 收了一个密码参数"
             assert "passwd" not in name.lower(), f"{platform}.__init__ 收了一个密码参数"
 

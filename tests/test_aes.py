@@ -85,7 +85,7 @@ def test_base64_wrapper_is_the_raw_ciphertext() -> None:
 
 def test_matches_openssl() -> None:
     """有 cryptography 时再拿它的 AES 当参照物做一轮交叉验证。"""
-    cryptography = pytest.importorskip("cryptography")
+    pytest.importorskip("cryptography")
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
     for plaintext, _expected in VECTORS:
@@ -138,8 +138,8 @@ def test_same_input_encrypts_to_the_same_output() -> None:
 
 def test_chinese_password_is_utf8_encoded() -> None:
     """中文密码按 UTF-8 编码（3 字节/字），不能按平台默认编码。"""
-    assert len(aes.encrypt_cbc(TRANSFER_KEY, "中文密码123".encode("utf-8"))) == 16
-    assert aes.encrypt_cbc_b64(TRANSFER_KEY, "中文密码123".encode("utf-8")) == \
+    assert len(aes.encrypt_cbc(TRANSFER_KEY, "中文密码123".encode())) == 16
+    assert aes.encrypt_cbc_b64(TRANSFER_KEY, "中文密码123".encode()) == \
         "5iwU745q53VMSx2jLDlFwQ=="
 
 

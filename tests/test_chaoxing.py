@@ -432,7 +432,7 @@ def test_chapter_name_drops_sbar_even_inside_the_link(provider):
 def test_locked_chapter_is_marked_unavailable(provider):
     """没有 knowledgeid 的节点点了也打不开——照样列出来，但标记成不可用。"""
     info = provider._parse_course_page(PAGE_TREE)
-    locked = [n for n in info["nodes"] if n["name"] == "被锁住的章节"][0]
+    locked = next(n for n in info["nodes"] if n["name"] == "被锁住的章节")
     assert locked["available"] is False
     assert locked["id"] == ""
 
@@ -679,9 +679,19 @@ def test_align_deadline_year_keeps_same_year_without_hint(monkeypatch):
     assert _align_deadline_year(due, None) is due
 
 
+def test_align_deadline_year_rolls_back_expired_last_year_homework_in_january(monkeypatch):
+    """跨年 1 月初看到状态为「已过期」且无剩余时间的 12-20 作业，必须回拨到去年 12 月，绝不能变成今年年底。"""
+    jan = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(chaoxing_mod, "now", lambda: jan)
+    parsed = datetime(2027, 12, 20, 23, 59, tzinfo=timezone.utc)
+    out = _align_deadline_year(parsed, None, expired=True)
+    assert out is not None and out.year == 2026 and out < jan
+
+
 def test_fill_works_attaches_only_to_known_courses(provider, monkeypatch):
     """课程名按 courseId 回查；不在课程列表里的课程不造假卡片。"""
-    from studydash.model import Course, now as model_now
+    from studydash.model import Course
+    from studydash.model import now as model_now
 
     detail_calls: list[str] = []
 
@@ -746,7 +756,8 @@ def test_fill_works_keeps_pending_review_label(provider, monkeypatch):
 
 def test_fill_works_respects_detail_cap(provider, monkeypatch):
     """详情请求有上限，超出的未提交项退回「剩余时间」估算，不编截止时间。"""
-    from studydash.model import Course, now as model_now
+    from studydash.model import Course
+    from studydash.model import now as model_now
 
     provider.account.options["max_work_details"] = 0
     detail_calls: list[str] = []
@@ -852,3 +863,93 @@ def test_extract_marg_handles_escaped_quotes():
     """字符串里的 ``\\"`` 不能提前结束引号状态。"""
     html = 'mArg = {"a":"x\\"}{ y","b":1};'
     assert json.loads(extract_marg(html)) == {"a": 'x"}{ y', "b": 1}
+
+
+def test_walk_cards_does_not_yield_duplicate_property_or_cards_mirror():
+    """真实 mArg 里 attachments[i].property 与 cards[].data[] 都有同 jobid 副本，绝不能重复吐出残缺节点。"""
+    from studydash.providers.chaoxing import _walk_cards
+
+    marg = {
+        "defaults": {"clazzId": "222"},
+        "cards": [
+            {
+                "id": 1,
+                "data": [
+                    {"jobid": "job-book-1", "bookname": "统计分析", "module": "insertbook"},
+                    {"jobid": "job-vid-1", "name": "1.1.mp4", "module": "insertvideo"},
+                ],
+            }
+        ],
+        "attachments": [
+            {
+                "type": "video",
+                "job": True,
+                "isPassed": False,
+                "jobid": "job-vid-1",
+                "objectId": "obj-1",
+                "property": {"jobid": "job-vid-1", "name": "1.1.mp4", "module": "insertvideo"},
+            },
+            {
+                "job": True,
+                "isPassed": True,
+                "jobid": "job-book-1",
+                "jtoken": "jtok-ok",
+                "property": {"jobid": "job-book-1", "bookname": "统计分析", "module": "insertbook"},
+            },
+        ],
+    }
+    nodes = list(_walk_cards(marg))
+    assert [n.get("jobid") for n in nodes] == ["job-vid-1", "job-book-1"]
+    assert nodes[1].get("jtoken") == "jtok-ok"
+
+
+def test_fetch_cards_marks_passed_status_and_skips_non_job_attachments(provider, monkeypatch):
+    """开启 options.chapters 时，已完成任务点必须标为完成态，不能一律 unknown 塞满待办。"""
+    from studydash.model import Course
+
+    marg_html = (
+        '<script>mArg = ""; try{ mArg = '
+        + json.dumps(
+            {
+                "attachments": [
+                    {
+                        "type": "video",
+                        "job": False,
+                        "isPassed": True,
+                        "jobid": "job-done",
+                        "property": {"jobid": "job-done", "module": "insertvideo", "name": "已看完视频"},
+                    },
+                    {
+                        "type": "video",
+                        "job": True,
+                        "isPassed": False,
+                        "jobid": "job-todo",
+                        "property": {"jobid": "job-todo", "module": "insertvideo", "name": "未看视频"},
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        )
+        + "; }catch(e){}</script>"
+    )
+    monkeypatch.setattr(provider.http, "get_text", lambda *a, **k: marg_html)
+    course = Course(id="111", name="统计学", platform="chaoxing", extra={"class_id": "222"})
+    cards = provider._fetch_cards(course, "444", "第一章")
+    assert [c.id for c in cards] == ["job-done", "job-todo"]
+    assert cards[0].finished is True
+    assert cards[1].finished is False
+
+
+def test_chapters_of_excludes_locked_empty_id_and_filters_zero_pending(provider):
+    """被锁住（id 为空）的章节绝不能出现在章节抓取列表里；only_pending=True 时跳过余量为 0 的已完成章节。"""
+    from studydash.model import Course
+
+    course = Course(id="1", name="统计学", platform="chaoxing")
+    provider._course_page_info = lambda _c: provider._parse_course_page(PAGE_TREE)
+
+    all_unlocked = provider._chapters_of(course)
+    assert all(kid for kid, _name in all_unlocked)
+    assert [kid for kid, _name in all_unlocked] == ["1236661559", "1236661639", "1236661561"]
+
+    pending_only = provider._chapters_of(course, only_pending=True)
+    assert [kid for kid, _name in pending_only] == ["1236661559", "1236661639"]

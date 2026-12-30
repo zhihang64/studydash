@@ -23,16 +23,17 @@ from __future__ import annotations
 import dataclasses
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from . import qr
 from .http import HttpClient
 from .login import (
     LoginError,
     Session,
-    check as check_session,
 )
+from .login import check as check_session
 
 __all__ = [
     "BASE",
@@ -40,13 +41,13 @@ __all__ = [
     "POLL_PATH",
     "QR_PATH",
     "REFER",
-    "QrTicket",
     "QrLoginError",
+    "QrTicket",
     "QrTimeoutError",
-    "request_code",
-    "poll_once",
-    "wait_for_scan",
     "login",
+    "poll_once",
+    "request_code",
+    "wait_for_scan",
 ]
 
 BASE = "https://passport2.chaoxing.com"
@@ -156,7 +157,7 @@ def request_code(client: HttpClient, *, log=None) -> QrTicket:
     if not uuid or not enc:
         raise QrLoginError(
             "登录页里没有 uuid/enc 字段，超星大概改版了。\n"
-            f"  → 跑 `studydash probe chaoxing` 留档，或者改用 --source live 在浏览器里登"
+            "  → 跑 `studydash probe chaoxing` 留档，或者改用 --source live 在浏览器里登"
         )
 
     png = client.get(
@@ -247,7 +248,7 @@ def _finish(client: HttpClient, payload: dict[str, Any], *, log=None) -> Session
         url = payload.get("twoFactorLoginPCUrl") or ""
         raise QrLoginError(
             "这个账号开了二次验证，扫码之后还要再过一道验证，程序做不了。\n"
-            f"  → 用 `studydash login --source live` 在浏览器里过掉二次验证，"
+            "  → 用 `studydash login --source live` 在浏览器里过掉二次验证，"
             "再用 `--source browser` 把 Cookie 读回来\n"
             + (f"  → 二次验证页面：{url}" if url else "")
         )
@@ -264,31 +265,29 @@ def _finish(client: HttpClient, payload: dict[str, Any], *, log=None) -> Session
 
 
 def session_cookie(client: HttpClient) -> str:
-    """从 Cookie 罐里取出能代表这次会话的 Cookie 串。
+    """从 Cookie 罐里合并出能覆盖超星各业务子域的完整会话 Cookie 串。
 
-    挑的原则不是「域对不对」——同一个罐子在 ``i.chaoxing.com`` /
-    ``mooc1`` / ``passport2`` 上各自拼出的头都合法——而是**带不带 ``_uid``**。
-    ``_uid`` 是登录成功后才下发的，缺了它的 Cookie 串拿去请求超星会被当成游客，
-    随后自检看到的就是登录页，于是「登录成功」被报成「会话不管用」。
-    所以先找带 ``_uid`` 的，再退回内容最多的那个（别拿一个只有 ``JSESSIONID``
-    的残缺头上路），最后才整罐兜底。
+    超星的课程、章节、阅读、直播散在 ``i`` / ``mooc2-ans`` / ``mooc1`` /
+    ``mooc1-2`` / ``passport2`` / ``zhibo`` 等多个子域，只取单一子域会丢掉
+    其它子域专有凭据；因此按优先级收集各子域头并拿整罐兜底去重合并。
     """
-    headers = []
+    merged: dict[str, str] = {}
     for url in (
         "https://i.chaoxing.com/base",
+        "https://mooc2-ans.chaoxing.com/",
         "https://mooc1.chaoxing.com/",
+        "https://mooc1-2.chaoxing.com/",
         "https://passport2.chaoxing.com/",
     ):
         header = client.cookie_header(url)
-        if header:
-            headers.append(header)
-    for header in headers:
-        if "_uid=" in header:
-            return header
-    if headers:
-        return max(headers, key=lambda h: h.count(";"))
-    pairs = client.jar_cookies()
-    return "; ".join(f"{name}={value}" for name, value in pairs)
+        for chunk in (header or "").split(";"):
+            key, sep, val = chunk.strip().partition("=")
+            if sep and key.strip() and val.strip():
+                merged.setdefault(key.strip(), val.strip())
+    for name, value in client.jar_cookies():
+        if name and value:
+            merged.setdefault(name, value)
+    return "; ".join(f"{name}={value}" for name, value in merged.items())
 
 
 # --------------------------------------------------------------------------- #

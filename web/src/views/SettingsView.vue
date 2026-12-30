@@ -6,7 +6,7 @@
  * 每个击键都发一次 PATCH 既没必要也会让「到底存了没有」变得含糊。
  * 主题是例外——它得立刻生效，所以那个单独走即点即存。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { api } from '@/api/client'
 import NoteBanner from '@/components/NoteBanner.vue'
@@ -25,14 +25,17 @@ const retries = ref(2)
 const fetchWorkers = ref(1)
 const userAgent = ref('')
 const alertDays = ref(3)
+const autoSyncMinutes = ref(0)
 const keepRaw = ref(true)
 // 题库：token 留空表示「不改」，只有真输了新 token 才算脏
 const tikuToken = ref('')
+const clearTikuToken = ref(false)
 const tikuApi = ref('https://tk.enncy.cn/query')
 const tikuCoverRate = ref(0.8)
 // 大模型：key 同样留空表示「不改」
 const llmBase = ref('')
 const llmKey = ref('')
+const clearLlmKey = ref(false)
 const llmModel = ref('deepseek-chat')
 const llmConf = ref(0.6)
 
@@ -123,13 +126,16 @@ const dirty = computed(() => {
     fetchWorkers.value !== http.fetch_workers ||
     userAgent.value !== http.user_agent ||
     tikuToken.value.trim() !== '' ||
+    clearTikuToken.value ||
     tikuApi.value !== tiku.api ||
     tikuCoverRate.value !== tiku.cover_rate ||
     llmBase.value !== llm.base_url ||
     llmModel.value !== llm.model ||
     llmConf.value !== llm.min_confidence ||
     llmKey.value.trim() !== '' ||
+    clearLlmKey.value ||
     alertDays.value !== settings.alertDays ||
+    autoSyncMinutes.value !== settings.autoSyncMinutes ||
     keepRaw.value !== (settings.view?.keep_raw ?? true)
   )
 })
@@ -144,13 +150,16 @@ function syncFromStore(): void {
   fetchWorkers.value = http.fetch_workers ?? 1
   userAgent.value = http.user_agent
   tikuToken.value = ''
+  clearTikuToken.value = false
   tikuApi.value = tiku.api
   tikuCoverRate.value = tiku.cover_rate
   llmBase.value = llm.base_url
   llmKey.value = ''
+  clearLlmKey.value = false
   llmModel.value = llm.model
   llmConf.value = llm.min_confidence
   alertDays.value = settings.alertDays
+  autoSyncMinutes.value = settings.autoSyncMinutes
   keepRaw.value = settings.view?.keep_raw ?? true
 }
 
@@ -172,25 +181,31 @@ async function saveAll(): Promise<void> {
       fetch_workers: Number(fetchWorkers.value),
       user_agent: userAgent.value.trim(),
     },
-    // token 留空 = 保持服务端已存的那个，别拿空串把它清掉
+    // token 留空 = 保持服务端已存的那个；勾选清除则显式发空串清掉
     tiku: {
       api: tikuApi.value.trim(),
       cover_rate: Number(tikuCoverRate.value),
-      ...(token ? { token } : {}),
+      ...(token ? { token } : clearTikuToken.value ? { token: '' } : {}),
     },
-    // key 留空 = 保持服务端已存的那个，别拿空串把它清掉
+    // key 留空 = 保持服务端已存的那个；勾选清除则显式发空串清掉
     llm: {
       base_url: llmBase.value.trim(),
       model: llmModel.value.trim() || 'deepseek-chat',
       min_confidence: Number(llmConf.value),
-      ...(llmKey.value.trim() ? { api_key: llmKey.value.trim() } : {}),
+      ...(llmKey.value.trim() ? { api_key: llmKey.value.trim() } : clearLlmKey.value ? { api_key: '' } : {}),
     },
-    ui: { theme: themeChoice.value, alert_days: Number(alertDays.value) },
+    ui: {
+      theme: themeChoice.value,
+      alert_days: Number(alertDays.value),
+      auto_sync_minutes: Number(autoSyncMinutes.value),
+    },
     keep_raw: keepRaw.value,
   })
   if (ok) {
     tikuToken.value = ''
+    clearTikuToken.value = false
     llmKey.value = ''
+    clearLlmKey.value = false
     toast.ok('设置已保存', '下次抓取就会用新的参数。')
   } else toast.error('保存失败', settings.error)
 }
@@ -206,10 +221,20 @@ async function runDoctor(): Promise<void> {
   else toast.ok('自检通过', '环境看起来没问题。')
 }
 
+let healthTimer = 0
+
 onMounted(() => {
   void settings.load()
   void session.load()
+  void session.refreshHealth()
   void settings.runDoctor()
+  healthTimer = window.setInterval(() => {
+    void session.refreshHealth()
+  }, 30_000)
+})
+
+onBeforeUnmount(() => {
+  window.clearInterval(healthTimer)
 })
 </script>
 
@@ -267,6 +292,18 @@ onMounted(() => {
           <label class="label" for="set-alert">提前几天提醒</label>
           <input id="set-alert" v-model.number="alertDays" class="input" type="number" min="0" max="30" step="1" />
           <p class="help">作业离截止还有几天时开始标红。默认 3 天。</p>
+        </div>
+
+        <div class="field">
+          <label class="label" for="set-autosync">后台定时自动同步</label>
+          <select id="set-autosync" v-model.number="autoSyncMinutes" class="select">
+            <option :value="0">关闭（仅手动同步）</option>
+            <option :value="15">每 15 分钟</option>
+            <option :value="30">每 30 分钟</option>
+            <option :value="60">每 1 小时</option>
+            <option :value="180">每 3 小时</option>
+          </select>
+          <p class="help">服务挂在后台时自动拉取最新作业与进度，打开页面不用等手动点同步。</p>
         </div>
       </div>
 
@@ -380,7 +417,18 @@ onMounted(() => {
         </div>
 
         <div class="field field--wide">
-          <label class="label" for="set-llm-key">API Key</label>
+          <div class="row">
+            <label class="label" for="set-llm-key">API Key</label>
+            <button
+              v-if="settings.llm.key_set && !clearLlmKey"
+              type="button"
+              class="btn btn--ghost btn--sm"
+              @click="clearLlmKey = true; llmKey = ''"
+            >
+              清除已保存的 Key
+            </button>
+            <span v-else-if="clearLlmKey" class="pill pill--warn">保存后将清除已存 Key</span>
+          </div>
           <input
             id="set-llm-key"
             v-model="llmKey"
@@ -389,8 +437,13 @@ onMounted(() => {
             autocomplete="off"
             spellcheck="false"
             :placeholder="
-              settings.llm.key_set ? `已配置（${settings.llm.api_key}），留空不改` : '粘贴服务商给你的 Key'
+              clearLlmKey
+                ? '保存后将清空已存 Key（重新输入可覆盖）'
+                : settings.llm.key_set
+                  ? `${settings.llm.api_key}，留空不改`
+                  : '粘贴服务商给你的 Key'
             "
+            @input="clearLlmKey = llmKey.trim() ? false : clearLlmKey"
           />
           <p class="help">只存在本机配置文件里，回读时打码。本机 Ollama 可以空着不填。</p>
         </div>
@@ -459,7 +512,18 @@ onMounted(() => {
 
       <div class="form">
         <div class="field field--wide">
-          <label class="label" for="set-tiku-token">题库 token</label>
+          <div class="row">
+            <label class="label" for="set-tiku-token">题库 token</label>
+            <button
+              v-if="settings.tiku.token_set && !clearTikuToken"
+              type="button"
+              class="btn btn--ghost btn--sm"
+              @click="clearTikuToken = true; tikuToken = ''"
+            >
+              清除已保存的 token
+            </button>
+            <span v-else-if="clearTikuToken" class="pill pill--warn">保存后将清除已存 token</span>
+          </div>
           <input
             id="set-tiku-token"
             v-model="tikuToken"
@@ -467,7 +531,14 @@ onMounted(() => {
             type="password"
             autocomplete="off"
             spellcheck="false"
-            :placeholder="settings.tiku.token_set ? `已配置（${settings.tiku.token}），留空不改` : '未配置'"
+            :placeholder="
+              clearTikuToken
+                ? '保存后将清空已存 token（重新输入可覆盖）'
+                : settings.tiku.token_set
+                  ? `${settings.tiku.token}，留空不改`
+                  : '未配置'
+            "
+            @input="clearTikuToken = tikuToken.trim() ? false : clearTikuToken"
           />
           <p class="help">
             题库服务里查到的那串 token。保存在本机配置文件里，接口回读时是打码的；留空表示不改。
@@ -538,7 +609,13 @@ onMounted(() => {
         </div>
       </dl>
 
-      <p v-if="dirty" class="help">「保留原始响应」要连上面的设置一起保存。</p>
+      <div v-if="dirty" class="row actions">
+        <button type="button" class="btn btn--primary" :disabled="settings.saving" @click="saveAll">
+          {{ settings.saving ? '保存中…' : '保存设置' }}
+        </button>
+        <button type="button" class="btn" @click="revert">放弃改动</button>
+        <span class="pill pill--warn">有未保存的改动</span>
+      </div>
     </section>
 
     <!-- ------------------------------ 自检 ------------------------------ -->
@@ -609,8 +686,8 @@ onMounted(() => {
 
       <NoteBanner
         tone="info"
-        title="这是个只读工具"
-        body="全项目只有一个网络出口，GET 随便读、POST 只能打到适配器显式声明的查询端点。它不会替你交作业、刷视频或点任何按钮。"
+        title="默认只读，写操作隔离且需二次确认"
+        body="日常同步、看板展示和导出全部走只读网络层，不发写请求；超星的任务点上报、章节测验答题与刷学习次数单独隔离，必须手动二次确认才会发出。"
       />
     </section>
   </div>

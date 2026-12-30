@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from studydash.htmlx import (
     VOID_TAGS,
     Node,
@@ -17,7 +15,6 @@ from studydash.htmlx import (
     regex_first,
     strip_tags,
 )
-
 
 # --------------------------------------------------------------------------- #
 # 基本解析

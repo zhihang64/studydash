@@ -70,6 +70,8 @@ export const useDashboardStore = defineStore('dashboard', () => {
   const hiddenCount = computed(() => hiddenCourses.value.length)
   /** 正在隐藏 / 取消隐藏的课程键，用来禁用按钮。 */
   const hiding = ref('')
+  /** 正在单门课快速刷新的课程键。 */
+  const refreshingCourse = ref('')
 
   const hasData = computed(() => courses.value.length > 0)
 
@@ -173,8 +175,24 @@ export const useDashboardStore = defineStore('dashboard', () => {
     })).filter((group) => group.items.length > 0)
   })
 
-  /** 详情抽屉用的单门课程。 */
-  function courseById(platform: string, id: string): CourseView | undefined {
+  /** 时间线各平台的真实待办条数（用于待办页平台筛选，避免错显示课程数）。 */
+  const timelinePlatforms = computed(() => {
+    const map = new Map<string, { id: string; name: string; count: number }>()
+    timeline.value.forEach((item) => {
+      const key = item.platform
+      const entry = map.get(key)
+      if (entry) entry.count += 1
+      else map.set(key, { id: key, name: item.platform_name || key, count: 1 })
+    })
+    return [...map.values()].sort((a, b) => b.count - a.count)
+  })
+
+  /** 详情抽屉用的单门课程；优先按完整 key（含学期）匹配，避免同课多学期冲突。 */
+  function courseById(platform: string, id: string, key = ''): CourseView | undefined {
+    if (key) {
+      const exact = courses.value.find((c) => c.key === key)
+      if (exact) return exact
+    }
     return courses.value.find((c) => c.platform === platform && c.id === id)
   }
 
@@ -267,6 +285,22 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
+  async function refreshCourse(course: Pick<CourseView, 'platform' | 'id' | 'key'>): Promise<boolean> {
+    if (!course.platform || !course.id || refreshingCourse.value) return false
+    refreshingCourse.value = course.key || `${course.platform}:${course.id}`
+    try {
+      await api.refreshCourse({
+        platform: course.platform,
+        course_id: course.id,
+        course_key: course.key || '',
+      })
+      await load()
+      return true
+    } finally {
+      refreshingCourse.value = ''
+    }
+  }
+
   return {
     payload,
     loading,
@@ -290,7 +324,9 @@ export const useDashboardStore = defineStore('dashboard', () => {
     hiddenCourses,
     hiddenCount,
     hiding,
+    refreshingCourse,
     availablePlatforms,
+    timelinePlatforms,
     visibleCourses,
     timelineGroups,
     courseById,
@@ -299,5 +335,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
     loadDemo,
     hideCourse,
     unhideCourse,
+    refreshCourse,
   }
 })

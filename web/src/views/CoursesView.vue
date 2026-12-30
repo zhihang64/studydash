@@ -5,72 +5,109 @@
  *
  * 路由 ``/courses/:platform/:id`` 复用这个组件，进去只显示那一门课。
  */
-import { computed, onMounted, watch } from 'vue'
-import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { computed, onMounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 
 import CourseCard from '@/components/CourseCard.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import NoteBanner from '@/components/NoteBanner.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import { toast } from '@/composables/useToast'
 import type { CourseView } from '@/api/types'
 import { useCatalogStore } from '@/stores/catalog'
 import { SORT_LABEL, useDashboardStore, type SortKey } from '@/stores/dashboard'
+import { useTasksStore } from '@/stores/tasks'
 
 const dash = useDashboardStore()
 const catalog = useCatalogStore()
-const route = useRoute()
-const router = useRouter()
+const tasks = useTasksStore()
 
 const SORTS = Object.keys(SORT_LABEL) as SortKey[]
 
-const detailPlatform = computed(() => (route.params.platform as string) || '')
-const detailId = computed(() => (route.params.id as string) || '')
-const inDetail = computed(() => Boolean(detailPlatform.value && detailId.value))
+const batchMode = ref(false)
+const selectedKeys = ref<string[]>([])
 
-const detailCourse = computed(() =>
-  inDetail.value ? dash.courseById(detailPlatform.value, detailId.value) : undefined,
+const list = computed(() => dash.visibleCourses)
+const chaoxingVisible = computed(() => list.value.filter((c) => c.platform === 'chaoxing'))
+const selectedCourses = computed(() =>
+  list.value.filter((c) => c.platform === 'chaoxing' && selectedKeys.value.includes(c.key)),
 )
-
-const list = computed(() => {
-  if (inDetail.value) {
-    const course = detailCourse.value
-    return course ? [course] : []
-  }
-  return dash.visibleCourses
-})
 
 const filtering = computed(() => Boolean(dash.query.trim()) || Boolean(dash.coursePlatformFilter))
 
-const emptyTitle = computed(() => {
-  if (inDetail.value) return '找不到这门课'
-  if (filtering.value) return '没有符合条件的课程'
-  return '还没有课程数据'
-})
+const emptyTitle = computed(() =>
+  filtering.value ? '没有符合条件的课程' : '还没有课程数据',
+)
 
-const emptyBody = computed(() => {
-  if (inDetail.value) return '它可能已经被移除，或者这次同步没取到。'
-  if (filtering.value) return '换个关键词，或者清掉筛选条件。'
-  return '先绑定账号并同步一次。'
-})
+const emptyBody = computed(() =>
+  filtering.value ? '换个关键词，或者清掉筛选条件。' : '先绑定账号并同步一次。',
+)
 
-function closeDetail(): void {
-  void router.push('/courses')
+function toggleBatchMode(): void {
+  batchMode.value = !batchMode.value
+  if (!batchMode.value) selectedKeys.value = []
+}
+
+function toggleSelect(course: CourseView): void {
+  if (course.platform !== 'chaoxing') return
+  if (selectedKeys.value.includes(course.key)) {
+    selectedKeys.value = selectedKeys.value.filter((k) => k !== course.key)
+  } else {
+    selectedKeys.value = [...selectedKeys.value, course.key]
+  }
+}
+
+function selectAllChaoxing(): void {
+  selectedKeys.value = chaoxingVisible.value.map((c) => c.key)
+}
+
+async function enqueueBatch(kind: 'writeback' | 'quiz' | 'learning'): Promise<void> {
+  const picked = selectedCourses.value
+  if (!picked.length) return
+  const items = picked.map((course) => ({
+    kind,
+    options:
+      kind === 'writeback'
+        ? {
+            platform: 'chaoxing',
+            course_id: course.id,
+            course_name: course.name,
+            apply: true,
+            mode: 'browser',
+            speed: 1,
+            workers: 2,
+            headless: true,
+            auto_unlock: true,
+          }
+        : kind === 'quiz'
+          ? { platform: 'chaoxing', course_id: course.id, course_name: course.name, apply: true }
+          : { platform: 'chaoxing', course_id: course.id, course_name: course.name, apply: true, times: 1, limit: 5 },
+  }))
+  const created = await tasks.startBatch(items)
+  if (created.length) {
+    selectedKeys.value = []
+    batchMode.value = false
+  }
 }
 
 async function hide(course: CourseView): Promise<void> {
   try {
     await dash.hideCourse(course.key)
+    selectedKeys.value = selectedKeys.value.filter((k) => k !== course.key)
     toast.ok(`已隐藏「${course.name}」`, '它和它的作业不再出现在总览与待办里。可以在「已隐藏课程」里恢复。')
-    // 详情页里藏的课已经从 payload 里消失，别再停在一个空详情上
-    if (inDetail.value) closeDetail()
   } catch (err) {
     toast.error('隐藏失败', err instanceof Error ? err.message : String(err))
   }
 }
 
-watch([detailPlatform, detailId], () => {
-  if (inDetail.value && !detailCourse.value) void dash.load()
-})
+async function refreshOne(course: CourseView): Promise<void> {
+  try {
+    await dash.refreshCourse(course)
+    toast.ok(`已刷新「${course.name}」`, '单门课进度与作业已更新。')
+  } catch (err) {
+    toast.error('刷新失败', err instanceof Error ? err.message : String(err))
+  }
+}
 
 onMounted(() => {
   void dash.load()
@@ -82,25 +119,28 @@ onMounted(() => {
   <div class="stack">
     <header class="head">
       <div>
-        <h1>{{ inDetail ? '课程详情' : '课程' }}</h1>
+        <h1>课程</h1>
         <p class="muted">
-          <template v-if="inDetail">
-            <RouterLink to="/courses">全部课程</RouterLink> / {{ detailCourse?.name || '未知课程' }}
-          </template>
-          <template v-else>
-            共 {{ dash.courses.length }} 门；当前显示 {{ list.length }} 门。
-          </template>
+          共 {{ dash.courses.length }} 门；当前显示 {{ list.length }} 门。点课程名或「工作台」进入单课预览与操作。
         </p>
       </div>
-      <button v-if="inDetail" type="button" class="btn btn--ghost btn--sm" @click="closeDetail">
-        返回列表
-      </button>
-      <RouterLink v-else class="btn btn--ghost btn--sm" to="/hidden">
-        已隐藏课程<span v-if="dash.hiddenCount" class="hidden-num">{{ dash.hiddenCount }}</span>
-      </RouterLink>
+      <div class="row">
+        <button
+          v-if="chaoxingVisible.length"
+          type="button"
+          class="btn btn--sm"
+          :class="batchMode ? 'btn--primary' : ''"
+          @click="toggleBatchMode"
+        >
+          {{ batchMode ? '退出批量操作' : '批量入队' }}
+        </button>
+        <RouterLink class="btn btn--ghost btn--sm" to="/hidden">
+          已隐藏课程<span v-if="dash.hiddenCount" class="hidden-num">{{ dash.hiddenCount }}</span>
+        </RouterLink>
+      </div>
     </header>
 
-    <div v-if="!inDetail" class="toolbar">
+    <div class="toolbar">
       <div class="search">
         <span class="search__icon" aria-hidden="true">⌕</span>
         <input
@@ -150,8 +190,19 @@ onMounted(() => {
       </div>
     </div>
 
+    <NoteBanner
+      v-if="dash.error"
+      tone="danger"
+      title="读取课程数据失败"
+      :body="dash.error"
+    >
+      <button type="button" class="btn btn--sm" style="margin-top: var(--s-2)" @click="dash.load()">
+        重试
+      </button>
+    </NoteBanner>
+
     <PageSkeleton
-      v-if="dash.loading && !dash.hasData && !inDetail"
+      v-if="dash.loading && !dash.hasData"
       :kpis="0"
       :rows="6"
       grid
@@ -164,13 +215,12 @@ onMounted(() => {
       :title="emptyTitle"
       :body="emptyBody"
     >
-      <RouterLink v-if="!filtering && !inDetail" class="btn btn--primary" to="/accounts">
+      <RouterLink v-if="!filtering" class="btn btn--primary" to="/accounts">
         绑定账号
       </RouterLink>
-      <button v-else-if="filtering" type="button" class="btn" @click="dash.clearFilters()">
+      <button v-else type="button" class="btn" @click="dash.clearFilters()">
         清除筛选
       </button>
-      <button v-else type="button" class="btn" @click="closeDetail">返回列表</button>
     </EmptyState>
 
     <div v-else class="grid">
@@ -180,8 +230,55 @@ onMounted(() => {
         class="reveal cv-auto"
         :course="course"
         :busy="dash.hiding === course.key"
+        :refreshing="dash.refreshingCourse === course.key"
+        :selectable="batchMode && course.platform === 'chaoxing'"
+        :selected="selectedKeys.includes(course.key)"
         @hide="hide"
+        @refresh="refreshOne"
+        @toggle-select="toggleSelect"
       />
+    </div>
+
+    <!-- 批量多选底部操作条 -->
+    <div v-if="batchMode" class="batchbar card">
+      <div class="row">
+        <strong>已选 {{ selectedCourses.length }} / {{ chaoxingVisible.length }} 门超星课</strong>
+        <button type="button" class="btn btn--ghost btn--sm" @click="selectAllChaoxing">全选超星</button>
+        <button
+          v-if="selectedCourses.length"
+          type="button"
+          class="btn btn--ghost btn--sm"
+          @click="selectedKeys = []"
+        >
+          清空
+        </button>
+      </div>
+      <div class="row">
+        <button
+          type="button"
+          class="btn btn--primary btn--sm"
+          :disabled="!selectedCourses.length"
+          @click="enqueueBatch('writeback')"
+        >
+          批量上报任务点
+        </button>
+        <button
+          type="button"
+          class="btn btn--sm"
+          :disabled="!selectedCourses.length"
+          @click="enqueueBatch('quiz')"
+        >
+          批量测验答题
+        </button>
+        <button
+          type="button"
+          class="btn btn--sm"
+          :disabled="!selectedCourses.length"
+          @click="enqueueBatch('learning')"
+        >
+          批量刷学习次数
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -291,5 +388,19 @@ onMounted(() => {
   .grid {
     grid-template-columns: 1fr;
   }
+}
+
+.batchbar {
+  position: sticky;
+  bottom: var(--s-4);
+  z-index: 20;
+  display: flex;
+  gap: var(--s-3);
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: var(--s-3) var(--s-4);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-3);
 }
 </style>

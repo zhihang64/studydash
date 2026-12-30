@@ -13,6 +13,7 @@ import LoginPanel from '@/components/LoginPanel.vue'
 import NoteBanner from '@/components/NoteBanner.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import PlatformChip from '@/components/PlatformChip.vue'
+import ReloginModal from '@/components/ReloginModal.vue'
 import { toast } from '@/composables/useToast'
 import { useAccountsStore } from '@/stores/accounts'
 import { useCatalogStore } from '@/stores/catalog'
@@ -26,27 +27,49 @@ const tasks = useTasksStore()
 const dash = useDashboardStore()
 
 const pendingDelete = ref('')
+const togglingKey = ref('')
 const addingPlatform = ref('')
 const addingLabel = ref('')
 
 const loginPanel = ref<InstanceType<typeof LoginPanel> | null>(null)
 
 const fetching = computed(() => tasks.active.some((t) => t.kind === 'fetch'))
+const probing = computed(() => tasks.active.some((t) => t.kind === 'probe'))
 
 const addablePlatforms = computed(() => catalog.platforms.filter((p) => p.id !== 'demo'))
 
 const showAddForm = ref(false)
+const reloginOpen = ref(false)
+const reloginPlatform = ref('chaoxing')
+const reloginLabel = ref('')
+
+function openRelogin(platform: string, label: string): void {
+  reloginPlatform.value = platform
+  reloginLabel.value = label
+  reloginOpen.value = true
+}
 
 function rowKey(platform: string, label: string): string {
   return `${platform}\u0000${label}`
 }
 
-async function toggleEnabled(platform: string, label: string, enabled: boolean): Promise<void> {
+async function toggleEnabled(
+  platform: string,
+  label: string,
+  enabled: boolean,
+  inputEl?: HTMLInputElement,
+): Promise<void> {
+  const key = rowKey(platform, label)
+  togglingKey.value = key
   try {
     await accounts.patch(platform, label, { enabled })
     toast.ok(enabled ? '已启用' : '已停用', `${catalog.fullName(platform)} · ${label}`)
   } catch (err) {
+    // 请求失败时把 DOM 复选框翻回原状，避免界面状态与后端脱节
+    if (inputEl) inputEl.checked = !enabled
     toast.error('改不动这个账号', err instanceof Error ? err.message : String(err))
+  } finally {
+    if (togglingKey.value === key) togglingKey.value = ''
   }
 }
 
@@ -83,12 +106,13 @@ async function fetchAll(): Promise<void> {
   await tasks.start('fetch', {})
 }
 
-async function fetchOne(platform: string): Promise<void> {
-  await tasks.start('fetch', { only: [platform] })
+async function fetchOne(platform: string, label: string): Promise<void> {
+  await tasks.start('fetch', { only: [platform], label })
 }
 
-async function probe(platform: string): Promise<void> {
-  await tasks.start('probe', { platform })
+async function probe(platform: string, label: string): Promise<void> {
+  const created = await tasks.start('probe', { platform, label })
+  if (created) tasks.openPanel()
 }
 
 async function refresh(): Promise<void> {
@@ -120,6 +144,17 @@ onMounted(() => {
     </header>
 
     <NoteBanner
+      v-if="accounts.error"
+      tone="danger"
+      title="读取账号列表失败"
+      :body="accounts.error"
+    >
+      <button type="button" class="btn btn--sm" style="margin-top: var(--s-2)" @click="refresh">
+        重试
+      </button>
+    </NoteBanner>
+
+    <NoteBanner
       v-if="dash.isDemo"
       tone="warn"
       title="当前看板显示的是演示数据"
@@ -127,6 +162,13 @@ onMounted(() => {
     />
 
     <LoginPanel ref="loginPanel" />
+
+    <ReloginModal
+      :open="reloginOpen"
+      :platform="reloginPlatform"
+      :label="reloginLabel"
+      @close="reloginOpen = false"
+    />
 
     <!-- ------------------------------ 已绑定 ------------------------------ -->
 
@@ -211,8 +253,9 @@ onMounted(() => {
                   <input
                     type="checkbox"
                     :checked="account.enabled"
+                    :disabled="togglingKey === rowKey(account.platform, account.label || '默认')"
                     :aria-label="`${account.enabled ? '停用' : '启用'} ${account.label || '默认'}`"
-                    @change="toggleEnabled(account.platform, account.label || '默认', ($event.target as HTMLInputElement).checked)"
+                    @change="toggleEnabled(account.platform, account.label || '默认', ($event.target as HTMLInputElement).checked, $event.target as HTMLInputElement)"
                   />
                   <span class="switch__text">{{ account.enabled ? '已启用' : '已停用' }}</span>
                 </label>
@@ -230,11 +273,31 @@ onMounted(() => {
                   <button type="button" class="btn btn--ghost btn--sm" @click="pendingDelete = ''">取消</button>
                 </template>
                 <template v-else>
-                  <button type="button" class="btn btn--sm" :disabled="fetching" @click="fetchOne(account.platform)">
-                    抓这个平台
+                  <button
+                    v-if="catalog.meta(account.platform)?.login"
+                    type="button"
+                    class="btn btn--sm"
+                    :class="!account.ok || !account.cookie_hint ? 'btn--primary' : 'btn--ghost'"
+                    @click="openRelogin(account.platform, account.label || '')"
+                  >
+                    {{ !account.cookie_hint ? '登录' : '重登' }}
                   </button>
-                  <button type="button" class="btn btn--ghost btn--sm" @click="probe(account.platform)">
-                    探测接口
+                  <button
+                    type="button"
+                    class="btn btn--sm"
+                    :disabled="fetching || !account.enabled"
+                    :title="account.enabled ? '只同步这一个账号' : '账号已停用，先开启启用开关'"
+                    @click="fetchOne(account.platform, account.label || '默认')"
+                  >
+                    抓这个账号
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn--ghost btn--sm"
+                    :disabled="probing"
+                    @click="probe(account.platform, account.label || '默认')"
+                  >
+                    {{ probing ? '探测中…' : '探测接口' }}
                   </button>
                   <button
                     type="button"

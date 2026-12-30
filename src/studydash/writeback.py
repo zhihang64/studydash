@@ -167,13 +167,17 @@ class WritebackError(ProviderError):
     """写回被拒绝或上报失败。"""
 
 
-def cookie_user_id(cookie: str) -> str:
-    """从 Cookie 里取 ``_uid``——上报签名要用它当 userid。"""
+def _cookie_value(cookie: str, target_name: str) -> str:
     for chunk in (cookie or "").split(";"):
         name, _, value = chunk.strip().partition("=")
-        if name.strip() == "_uid":
+        if name.strip() == target_name:
             return value.strip()
     return ""
+
+
+def cookie_user_id(cookie: str) -> str:
+    """从 Cookie 里取 ``_uid``——上报签名要用它当 userid。"""
+    return _cookie_value(cookie, "_uid")
 
 
 def parse_mission_counts(html: str) -> tuple[int, int] | None:
@@ -228,16 +232,31 @@ def build_report_url(
     playing_time: int | None = None,
     isdrag: int = 4,
     stamp_ms: int | None = None,
+    video_face_capture_enc: str = "",
+    att_duration: int = 0,
+    att_duration_enc: str = "",
+    course_engine_info: bool = False,
 ) -> str:
-    """拼出上报地址。参数顺序与平台前端保持一致，别随手重排。"""
+    """拼出上报地址。参数与顺序对齐超星线上 ``videojs-ext.min.js``（含 ``attDurationEnc``）。"""
     playing = int(duration if playing_time is None else playing_time)
     ts = int(time.time() * 1000) if stamp_ms is None else int(stamp_ms)
-    tail = (
-        f"/{dtoken}?clazzId={clazz_id}&playingTime={playing}&duration={int(duration)}"
-        f"&clipTime=0_{int(duration)}&objectId={object_id}&otherInfo={other_info}"
-        f"&jobid={jobid}&userid={user_id}&isdrag={isdrag}&view=pc&enc={enc}"
-        f"&rt={rt}&dtype={dtype}&_t={ts}"
-    )
+    ce = "true" if course_engine_info else "false"
+    if dtype == "Video":
+        tail = (
+            f"/{dtoken}?clazzId={clazz_id}&playingTime={playing}&duration={int(duration)}"
+            f"&clipTime=0_{int(duration)}&objectId={object_id}&otherInfo={other_info}"
+            f"&jobid={jobid}&userid={user_id}&isdrag={isdrag}&view=pc&enc={enc}"
+            f"&rt={rt}&videoFaceCaptureEnc={video_face_capture_enc}&dtype={dtype}&_t={ts}"
+            f"&attDuration={int(att_duration)}&attDurationEnc={att_duration_enc}"
+            f"&courseEngineInfo={ce}"
+        )
+    else:
+        tail = (
+            f"/{dtoken}?clazzId={clazz_id}&playingTime={playing}&duration={int(duration)}"
+            f"&clipTime=0_{int(duration)}&objectId={object_id}&otherInfo={other_info}"
+            f"&jobid={jobid}&userid={user_id}&isdrag={isdrag}&view=pc&enc={enc}"
+            f"&rt={rt}&dtype={dtype}&_t={ts}&courseEngineInfo={ce}"
+        )
     return report_url.rstrip("/") + tail
 
 
@@ -272,11 +291,19 @@ class VideoTarget:
     play_time_ms: int = 0
     #: 卡片页里 ``isPassed`` 是否已经为真（已完成的任务点不该再报）。
     passed: bool = False
-    #: 卡片页给的片长（秒，``attDuration``）。有了它就能在发任何请求之前判断死态。
+    #: 卡片页给的片长（秒，``attDuration``）与时长签名（``attDurationEnc``）。
+    #: 超星 2025/2026 线上播放器要求在上报地址里同时带回 ``attDuration`` 与 ``attDurationEnc``。
     att_duration: int = 0
+    att_duration_enc: str = ""
     #: 卡片页给的 ``videoFaceCaptureEnc``。非空说明这个视频开了人脸抓拍/防代刷，
     #: 实测这类视频一次跳满之后平台只记 ``playTime``，``isPassed`` 永远是 false。
     face_capture: str = ""
+    #: 课程级人脸抓拍开关（来自 ``defaults.chapterCapture`` / ``silentFaceCapture``）。
+    #: 实测 ``videojs-ext.min.js`` 仅在 ``chapterCapture == 1`` 或 ``silentFaceCapture == 1`` 时启用抓拍。
+    course_capture: bool = False
+    capture_flags: tuple[str, ...] = ()
+    #: 卡片页 ``defaults.reportTimeInterval`` 给的心跳上报间隔（秒，默认 60）。
+    report_interval: int = 60
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -363,10 +390,12 @@ class ChaoxingVideoWriter:
         log: Log | None = None,
         apply: bool = False,
         sleep: Any = time.sleep,
-        interval: float = 59.8,
+        interval: float = 61.0,
         max_pages: int = 20,
         force: bool = False,
         ramp_delay: float = RAMP_DELAY,
+        speed: float = 1.0,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> None:
         self.account = account
         self.settings = settings or HttpSettings()
@@ -375,11 +404,10 @@ class ChaoxingVideoWriter:
         self.sleep = sleep if sleep is not None else time.sleep
         self.interval = float(interval)
         self.max_pages = max(1, int(max_pages))
-        #: 忽略「人脸抓拍」这道保险。抓拍视频实测报不出通过，但拿一门还有救的课
-        #: 试 ``--paced`` 时，加 ``--force`` 就能让它真的发。
         self.force = bool(force)
-        #: 递进上报每步之间的间隔（秒）。实测 1.5 秒就够，不需要等真实时长。
         self.ramp_delay = max(0.0, float(ramp_delay))
+        self.speed = max(1.0, min(2.0, float(speed or 1.0)))
+        self._cancel_cb = check_cancelled
         #: 上一次 403/验证码拦截的说明。空串表示没被拦过。上报层的 reason 会带上它，
         #: 免得把「平台让我过验证码」报成「网络中断」。
         self.blocked = ""
@@ -387,7 +415,11 @@ class ChaoxingVideoWriter:
         #: 形如 ``{course_id: {种类: 个数}}``。章节测验就在这里面。
         self.unsupported: dict[str, dict[str, int]] = {}
         self._unsupported_seen: set[str] = set()
+        self._unsupported_lock = threading.Lock()
+        self.last_scan_stats: dict[str, Any] = {}
+        self.last_capture_flags: tuple[str, ...] = ()
         self.user_id = cookie_user_id(account.cookie)
+        self.fid = _cookie_value(account.cookie, "fid")
         self.http = HttpClient(
             cookie=account.cookie,
             timeout=self.settings.timeout,
@@ -429,7 +461,10 @@ class ChaoxingVideoWriter:
 
     def chapters(self, course: Course) -> list[tuple[str, str]]:
         try:
-            return self.provider._chapters_of(course)
+            try:
+                return self.provider._chapters_of(course, only_pending=not self.force)
+            except TypeError:
+                return self.provider._chapters_of(course)
         except (HttpError, ProviderError) as exc:
             self.log.warn(f"  {course.name}: 章节读取失败 {exc}")
             return []
@@ -455,7 +490,7 @@ class ChaoxingVideoWriter:
             cpi=target_course.extra.get("cpi", ""),
         )
         _assert_prefix(url, READ_URL_PREFIXES, "知识卡页")
-        html = self.http.get_text(url, note=f"卡片页 {knowledge_id}#{page}")
+        html = self._client().get_text(url, note=f"卡片页 {knowledge_id}#{page}")
         if not html:
             return None
         raw_json = extract_marg(html)
@@ -468,50 +503,87 @@ class ChaoxingVideoWriter:
             return None
         return data if isinstance(data, dict) else None
 
-    def iter_targets(self, course: Course) -> Iterator[VideoTarget]:
-        """列出这门课所有待写回的任务点（不发送任何写请求）。
+    def _check_cancelled(self) -> None:
+        if self._cancel_cb is not None:
+            self._cancel_cb()
 
-        :data:`TASK_KINDS` 里的六种都会产出，调用方可以按 ``target.kind`` 过滤。
-        """
-        clazz_id = str(course.extra.get("class_id", ""))
-        cpi = str(course.extra.get("cpi", ""))
-        for knowledge_id, chapter_name in self.chapters(course):
-            seen_page = False
-            for page in range(self.max_pages):
-                data = self._cards(course, knowledge_id, page)
-                if data is None:
-                    break
-                seen_page = True
-                defaults = data.get("defaults")
-                if not isinstance(defaults, dict):
-                    defaults = {}
-                # 平台把上报地址与班级信息放在 defaults 里，不在顶层。
-                report_url = str(defaults.get("reportUrl") or data.get("reportUrl") or "")
-                clazz_id = str(defaults.get("clazzId") or clazz_id)
-                cpi = str(defaults.get("cpi") or cpi)
-                # 阅读/文档/图书的 jobid 端点带的是 defaults 里的 knowledgeid，
-                # 没给才回退到本章节的 knowledgeid。
-                job_knowledge_id = str(defaults.get("knowledgeid") or knowledge_id)
-                for node in _walk_cards(data):
-                    kind = classify_node(node)
-                    if not kind:
-                        self._note_unsupported(course, node)
-                        continue
-                    jobid = str(node.get("jobid") or node.get("jobId") or "")
-                    if not jobid:
-                        continue
-                    object_id = str(node.get("objectId") or "")
-                    # 音视频要靠 objectId 去 /ananas/status 取 duration 与 dtoken，
-                    # 其余四种只要 jobid 就能发。
-                    if kind in ("video", "audio") and not object_id:
-                        continue
-                    property_ = node.get("property")
-                    prop = property_ if isinstance(property_, dict) else {}
-                    yield VideoTarget(
+    def _scan_chapter(
+        self,
+        course: Course,
+        knowledge_id: str,
+        chapter_name: str,
+        clazz_id: str,
+        cpi: str,
+    ) -> list[VideoTarget]:
+        """线程安全地扫描单个章节的所有卡片页并返回任务点列表。"""
+        out: list[VideoTarget] = []
+        seen_page = False
+        seen_jobs: set[str] = set()
+        for page in range(self.max_pages):
+            self._check_cancelled()
+            data = self._cards(course, knowledge_id, page)
+            if data is None:
+                break
+            seen_page = True
+            raw_cards = data.get("cards")
+            declared_pages = (
+                len(raw_cards) if isinstance(raw_cards, list) and raw_cards else None
+            )
+            defaults = data.get("defaults")
+            if not isinstance(defaults, dict):
+                defaults = {}
+            report_url = str(defaults.get("reportUrl") or data.get("reportUrl") or "")
+            cur_clazz = str(defaults.get("clazzId") or clazz_id)
+            cur_cpi = str(defaults.get("cpi") or cpi)
+            report_interval = max(15, min(120, _as_int(defaults.get("reportTimeInterval"), 60)))
+            job_knowledge_id = str(defaults.get("knowledgeid") or knowledge_id)
+            # 实测超星 videojs-ext.min.js：只有 chapterCapture==1 或 silentFaceCapture==1
+            # 才会真正启用抓拍；chapterCapture==0 时 startCapture/playingCapture 仅为默认子项不生效。
+            chapter_cap = _as_int(defaults.get("chapterCapture"), 0) > 0
+            silent_cap = _as_int(defaults.get("silentFaceCapture"), 0) > 0
+            cap_flags_list: list[str] = []
+            if chapter_cap:
+                cap_flags_list.append("chapterCapture")
+                for sub in ("startCapture", "playingCapture", "endCapture", "playingLoopCapture"):
+                    if _as_int(defaults.get(sub), 0) > 0:
+                        cap_flags_list.append(sub)
+            if silent_cap:
+                cap_flags_list.append("silentFaceCapture")
+            cap_flags = tuple(cap_flags_list)
+            if cap_flags:
+                with self._unsupported_lock:
+                    self.last_capture_flags = tuple(
+                        sorted(set(self.last_capture_flags) | set(cap_flags))
+                    )
+            had_job_nodes = False
+            new_on_page = 0
+            for node in _walk_cards(data):
+                kind = classify_node(node)
+                if not kind:
+                    self._note_unsupported(course, node)
+                    continue
+                jobid = str(node.get("jobid") or node.get("jobId") or "")
+                if not jobid:
+                    continue
+                had_job_nodes = True
+                if jobid in seen_jobs:
+                    continue
+                seen_jobs.add(jobid)
+                new_on_page += 1
+                object_id = str(node.get("objectId") or "")
+                if kind in ("video", "audio") and not object_id:
+                    continue
+                property_ = node.get("property")
+                prop = property_ if isinstance(property_, dict) else {}
+                passed = bool(node.get("isPassed")) or (
+                    "job" in node and not node.get("job")
+                )
+                out.append(
+                    VideoTarget(
                         course_id=str(course.id),
                         course_name=course.name,
-                        clazz_id=clazz_id,
-                        cpi=cpi,
+                        clazz_id=cur_clazz,
+                        cpi=cur_cpi,
                         knowledge_id=job_knowledge_id,
                         chapter=chapter_name,
                         jobid=jobid,
@@ -528,11 +600,100 @@ class ChaoxingVideoWriter:
                         vdoid=str(prop.get("vdoid") or ""),
                         play_time_ms=_as_int(node.get("playTime"), 0),
                         att_duration=_as_int(node.get("attDuration"), 0),
-                        passed=bool(node.get("isPassed")),
+                        att_duration_enc=str(node.get("attDurationEnc") or ""),
+                        passed=passed,
                         face_capture=str(node.get("videoFaceCaptureEnc") or ""),
+                        course_capture=bool(cap_flags) if kind in ("video", "audio") else False,
+                        capture_flags=cap_flags if kind in ("video", "audio") else (),
+                        report_interval=report_interval,
                     )
-            if not seen_page:
-                self.log.debug(f"  {chapter_name}: 没有可读的知识卡页")
+                )
+            if declared_pages is not None and page + 1 >= declared_pages:
+                break
+            if page > 0 and declared_pages is None and had_job_nodes and new_on_page == 0:
+                break
+        if not seen_page:
+            self.log.debug(f"  {chapter_name}: 没有可读的知识卡页")
+        return out
+
+    def iter_targets(
+        self,
+        course: Course,
+        *,
+        max_chapters: int = 0,
+        chapter_offset: int = 0,
+        scan_workers: int = 1,
+        knowledge_ids: Sequence[str] | None = None,
+        on_scan_progress: Callable[[int, int, str], None] | None = None,
+    ) -> Iterator[VideoTarget]:
+        """列出这门课所有待写回的任务点（不发送任何写请求）。
+
+        支持按 ``knowledge_ids`` 精确只扫指定章节、按 ``chapter_offset`` / ``max_chapters``
+        分批扫描、按 ``scan_workers`` 多线程并发扫章节，并在每章前后实时响应取消信号。
+        """
+        self._check_cancelled()
+        clazz_id = str(course.extra.get("class_id", ""))
+        cpi = str(course.extra.get("cpi", ""))
+        wanted_kids = {str(k).strip() for k in (knowledge_ids or []) if str(k).strip()}
+        all_chapters = [
+            (str(kid).strip(), name)
+            for kid, name in self.chapters(course)
+            if str(kid).strip()
+        ]
+        if wanted_kids:
+            all_chapters = [(kid, name) for kid, name in all_chapters if kid in wanted_kids]
+        total_chapters = len(all_chapters)
+        start = max(0, int(chapter_offset))
+        end = total_chapters if max_chapters <= 0 else min(total_chapters, start + int(max_chapters))
+        batch = all_chapters[start:end]
+        self.last_scan_stats = {
+            "total_chapters": total_chapters,
+            "chapter_offset": start,
+            "scanned_chapters": end,
+            "has_more": end < total_chapters,
+        }
+        if not batch:
+            return
+
+        workers = max(1, min(6, int(scan_workers)))
+        if workers <= 1 or len(batch) <= 1:
+            for idx, (kid, name) in enumerate(batch, 1):
+                self._check_cancelled()
+                if on_scan_progress is not None:
+                    on_scan_progress(idx, len(batch), name)
+                yield from self._scan_chapter(course, kid, name, clazz_id, cpi)
+            return
+
+        slots: list[list[VideoTarget]] = [[] for _ in batch]
+        prog_lock = threading.Lock()
+        prog = {"done": 0, "cancelled": None}
+
+        def _work(idx: int, kid: str, name: str) -> None:
+            with prog_lock:
+                if prog["cancelled"] is not None:
+                    return
+            try:
+                self._check_cancelled()
+                slots[idx] = self._scan_chapter(course, kid, name, clazz_id, cpi)
+            except BaseException as exc:
+                with prog_lock:
+                    if prog["cancelled"] is None:
+                        prog["cancelled"] = exc
+                raise
+            with prog_lock:
+                prog["done"] += 1
+                done_n = prog["done"]
+            if on_scan_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_scan_progress(done_n, len(batch), name)
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="studydash-scan") as pool:
+            futs = [pool.submit(_work, i, kid, name) for i, (kid, name) in enumerate(batch)]
+            for fut in futs:
+                fut.result()
+        self._check_cancelled()
+        for chunk in slots:
+            yield from chunk
 
     def _note_unsupported(self, course: Course, node: dict[str, Any]) -> None:
         """记下「有 jobid 但这套协议覆盖不到」的任务点，尤其是章节测验。
@@ -561,17 +722,20 @@ class ChaoxingVideoWriter:
         if label is None:
             return
         mark = f"{course.id}:{jobid}"
-        if mark in self._unsupported_seen:
-            return
-        self._unsupported_seen.add(mark)
-        bucket = self.unsupported.setdefault(str(course.id), {})
-        bucket[label] = bucket.get(label, 0) + 1
+        with self._unsupported_lock:
+            if mark in self._unsupported_seen:
+                return
+            self._unsupported_seen.add(mark)
+            bucket = self.unsupported.setdefault(str(course.id), {})
+            bucket[label] = bucket.get(label, 0) + 1
 
     # -- 上报 --------------------------------------------------------------- #
 
     def status(self, object_id: str) -> dict[str, Any] | None:
         """读视频状态，拿 ``duration`` 与 ``dtoken``。失败返回 None。"""
         url = EP_VIDEO_STATUS.format(object_id=object_id, ms=int(time.time() * 1000))
+        if self.fid:
+            url = url.replace("?k=&", f"?k={self.fid}&", 1)
         _assert_prefix(url, READ_URL_PREFIXES, "视频状态")
         data = self._client().get_json(
             url, headers=_STATUS_HEADERS, note="视频状态", default=None
@@ -624,6 +788,8 @@ class ChaoxingVideoWriter:
         paced: bool = False,
         playing_time: int | None = None,
         ramp: bool = False,
+        smart: bool = False,
+        speed: float | None = None,
     ) -> dict[str, Any]:
         """上报一个视频任务点。
 
@@ -678,11 +844,46 @@ class ChaoxingVideoWriter:
         if early is not None:
             return early
 
+        if smart:
+            return self._report_smart(target, duration, dtoken, result, speed=speed)
         if ramp:
             return self._report_ramp(target, duration, dtoken, result)
         if paced:
-            return self._report_paced(target, duration, dtoken, result)
+            return self._report_paced(target, duration, dtoken, result, speed=speed)
         return self._report_once(target, duration, dtoken, result, playing_time=playing_time)
+
+    def _report_smart(
+        self,
+        target: VideoTarget,
+        duration: int,
+        dtoken: str,
+        result: dict[str, Any],
+        *,
+        speed: float | None = None,
+    ) -> dict[str, Any]:
+        """智能模式：先尝试 3 步递进快过；若平台因时长校验回 isPassed=false，自动降级为真实心跳挂机。"""
+        eff_speed = max(1.0, min(2.0, float(speed if speed is not None else self.speed)))
+        if not self.apply:
+            result["ok"] = None
+            result["status"] = "dry"
+            result["reason"] = (
+                f"演练（智能模式）：先 3 步递进快刷，未通过则按 {eff_speed:g}x 速率自动降级为真实心跳"
+            )
+            self.log.info(f"  [演练-智能] {target.label}（{duration} 秒，降级速率 {eff_speed:g}x）")
+            return result
+
+        self._report_ramp(target, duration, dtoken, result)
+        if result.get("status") != "unconfirmed" or self.blocked:
+            return result
+
+        self.log.info(
+            f"  {target.label}: 递进未通过（疑似平台开启时长校验），自动降级为 {eff_speed:g}x 真实心跳挂机…"
+        )
+        result["reason"] = ""
+        self._report_paced(target, duration, dtoken, result, speed=eff_speed)
+        if result.get("reason"):
+            result["reason"] += f"（智能降级 {eff_speed:g}x 心跳）"
+        return result
 
     def _report_ramp(
         self,
@@ -709,9 +910,16 @@ class ChaoxingVideoWriter:
             self.log.info(f"  [演练] {target.label}：{chain} 秒")
             return result
         for index, point in enumerate(steps, 1):
+            drag = 4 if index == len(steps) else (3 if index == 1 else 0)
             # 中间几步不出声：一个任务点刷三行 ✓ 只会把日志读成三个任务点。
             self._report_once(
-                target, duration, dtoken, result, playing_time=point, quiet=index < len(steps)
+                target,
+                duration,
+                dtoken,
+                result,
+                playing_time=point,
+                isdrag=drag,
+                quiet=index < len(steps),
             )
             if result.get("status") == "failed":
                 return result
@@ -770,6 +978,7 @@ class ChaoxingVideoWriter:
         result: dict[str, Any],
         *,
         playing_time: int | None = None,
+        isdrag: int = 4,
         quiet: bool = False,
     ) -> dict[str, Any]:
         enc = build_enc(
@@ -793,6 +1002,10 @@ class ChaoxingVideoWriter:
             rt=target.rt,
             dtype=target.dtype,
             playing_time=playing_time,
+            isdrag=isdrag,
+            video_face_capture_enc=target.face_capture,
+            att_duration=target.att_duration,
+            att_duration_enc=target.att_duration_enc,
         )
         if not self.apply:
             result["reason"] = f"演练：{duration} 秒一次送到片尾"
@@ -808,12 +1021,21 @@ class ChaoxingVideoWriter:
             result["reason"] = self._send_failed_reason()
             self.log.warn(f"  {target.label}: {result['reason']}")
             return result
-        self._judge(data, result)
+        self._judge(data, result, course_capture=target.course_capture)
         if not quiet:
-            self.log.ok(f"  {target.label}: {duration} 秒")
+            if result.get("ok"):
+                self.log.ok(f"  {target.label}: {duration} 秒")
+            else:
+                self.log.warn(f"  {target.label}: {result['reason']}")
         return result
 
-    def _judge(self, data: dict[str, Any], result: dict[str, Any]) -> None:
+    def _judge(
+        self,
+        data: dict[str, Any],
+        result: dict[str, Any],
+        *,
+        course_capture: bool = False,
+    ) -> None:
         """按平台回的 ``isPassed`` 判这个任务点到底有没有完成。
 
         这是唯一可信的判据：``isPassed=true`` 表示平台已把任务点标成通过，
@@ -833,6 +1055,8 @@ class ChaoxingVideoWriter:
                 f"（videoTimeLimit={data.get('videoTimeLimit')}, "
                 f"hasJobLimit={data.get('hasJobLimit')}）"
             )
+            if course_capture:
+                result["reason"] += "；该课程已开启人脸抓拍（startCapture/playingCapture），未完成人脸校验时平台只记时长不判通过"
 
     def _report_job(self, target: VideoTarget, result: dict[str, Any]) -> dict[str, Any]:
         """阅读/文档/图书/直播任务点：一次 GET，看平台回的文本判定成败。
@@ -906,9 +1130,10 @@ class ChaoxingVideoWriter:
         result["status"] = "passed" if ok else "unconfirmed"
         if ok:
             result["reason"] = f"平台确认完成（{text[:60].strip()!r}）"
+            self.log.ok(f"  {target.kind_label} {target.label}: {result['reason']}")
         else:
             result["reason"] = f"平台没确认：{text[:120].strip()!r}"
-        self.log.ok(f"  {target.kind_label} {target.label}: {result['reason']}")
+            self.log.warn(f"  {target.kind_label} {target.label}: {result['reason']}")
 
     def _report_paced(
         self,
@@ -916,15 +1141,23 @@ class ChaoxingVideoWriter:
         duration: int,
         dtoken: str,
         result: dict[str, Any],
+        *,
+        speed: float | None = None,
     ) -> dict[str, Any]:
-        total_minutes = duration // 60
-        rest = duration - total_minutes * 60
+        eff_speed = max(1.0, min(2.0, float(speed if speed is not None else self.speed)))
+        step = max(15, min(120, int(target.report_interval or 60)))
+        start_sec = min(max(0, int(target.play_time_ms or 0) // 1000), max(0, duration - 1))
+        remaining = max(0, duration - start_sec)
+        total_segments = remaining // step
+        rest = remaining - total_segments * step
+        est_wall = round(remaining / eff_speed)
         if not self.apply:
+            resume_note = f"，从 {start_sec} 秒续播" if start_sec > 0 else ""
             self.log.info(
-                f"  [演练] {target.label}：{duration} 秒，逐分钟上报 "
-                f"{total_minutes + (1 if rest else 0)} 次（约 {duration} 秒）"
+                f"  [演练] {target.label}：{duration} 秒{resume_note}，按 {step}s/{eff_speed:g}x 真实心跳上报 "
+                f"{total_segments + (1 if rest else 0)} 次（预计约 {est_wall} 秒）"
             )
-            result["reason"] = "演练：逐分钟上报"
+            result["reason"] = f"演练：真实心跳上报（{eff_speed:g}x）"
             return result
 
         data = self._send(
@@ -942,21 +1175,28 @@ class ChaoxingVideoWriter:
                     user_id=self.user_id,
                     jobid=target.jobid,
                     object_id=target.object_id,
-                    playing_time=0,
+                    playing_time=start_sec,
                     duration=duration,
                 ),
                 rt=target.rt,
                 dtype=target.dtype,
-                playing_time=0,
+                playing_time=start_sec,
                 isdrag=3,
+                video_face_capture_enc=target.face_capture,
+                att_duration=target.att_duration,
+                att_duration_enc=target.att_duration_enc,
             )
         )
         result["requests"] += 1
-        self.log.debug(f"  {target.label}: 起点已报 {bool(data)}")
+        self.log.debug(f"  {target.label}: 起点 {start_sec}s 已报 {bool(data)}")
 
-        for minute in range(total_minutes):
-            self.sleep(self.interval)
-            playing = minute * 60 + 59
+        # 默认 interval=61s 对 60s 步长，保证 1.0x 下真实耗时严格 >= 视频增量；
+        # 测试或用户显式给更小 interval（如 0.01）时仍按显式值执行。
+        seg_base = self.interval if self.interval < float(step) else max(float(step), self.interval)
+        seg_sleep = seg_base / eff_speed
+        for seg in range(total_segments):
+            self.sleep(seg_sleep)
+            playing = min(duration - 1, start_sec + seg * step + (step - 1))
             data = self._send(
                 build_report_url(
                     report_url=target.report_url,
@@ -979,15 +1219,19 @@ class ChaoxingVideoWriter:
                     dtype=target.dtype,
                     playing_time=playing,
                     isdrag=0,
+                    video_face_capture_enc=target.face_capture,
+                    att_duration=target.att_duration,
+                    att_duration_enc=target.att_duration_enc,
                 )
             )
             result["requests"] += 1
-            self.log.debug(f"  {target.label}: {playing}/{duration}")
+            self.log.debug(f"  {target.label}: {playing}/{duration} ({eff_speed:g}x)")
             if data is None:
                 result["reason"] = "中途上报失败"
                 return result
         if rest:
-            self.sleep(min(self.interval, rest))
+            rest_margin = 1.0 if self.interval > float(step) else 0.0
+            self.sleep(min(self.interval, float(rest) + rest_margin) / eff_speed)
         data = self._send(
             build_report_url(
                 report_url=target.report_url,
@@ -1010,6 +1254,9 @@ class ChaoxingVideoWriter:
                 dtype=target.dtype,
                 playing_time=duration,
                 isdrag=4,
+                video_face_capture_enc=target.face_capture,
+                att_duration=target.att_duration,
+                att_duration_enc=target.att_duration_enc,
             )
         )
         result["requests"] += 1
@@ -1018,8 +1265,11 @@ class ChaoxingVideoWriter:
             result["reason"] = "中途上报失败"
             self.log.warn(f"  {target.label}: {result['reason']}")
             return result
-        self._judge(data, result)
-        self.log.ok(f"  {target.label}: {duration} 秒（逐分钟）")
+        self._judge(data, result, course_capture=target.course_capture)
+        if result.get("ok"):
+            self.log.ok(f"  {target.label}: {duration} 秒（真实心跳 {eff_speed:g}x）")
+        else:
+            self.log.warn(f"  {target.label}: {result['reason']}（真实心跳 {eff_speed:g}x）")
         return result
 
     # -- 批量 --------------------------------------------------------------- #
@@ -1030,6 +1280,10 @@ class ChaoxingVideoWriter:
         *,
         limit: int = 0,
         kinds: Sequence[str] | None = None,
+        job_ids: Sequence[str] | None = None,
+        knowledge_ids: Sequence[str] | None = None,
+        scan_workers: int = 1,
+        on_scan_progress: Callable[[int, int, str], None] | None = None,
     ) -> list[tuple[Course, VideoTarget]]:
         """先清点一遍待写回的任务点，好让调用方知道总数（进度条要用）。
 
@@ -1048,20 +1302,39 @@ class ChaoxingVideoWriter:
           这样 ``--limit`` 截断时先砍掉的是没救的。
         """
         wanted = _normalize_kinds(kinds)
+        wanted_jobs = {str(j).strip() for j in (job_ids or []) if str(j).strip()}
         out: list[tuple[Course, VideoTarget]] = []
         skipped_passed = 0
         self.unsupported = {}
         self._unsupported_seen = set()
         for course in courses:
+            self._check_cancelled()
             self.log.step(f"{course.name}")
             batch: list[tuple[Course, VideoTarget]] = []
-            for target in self.iter_targets(course):
+            try:
+                target_iter = self.iter_targets(
+                    course,
+                    scan_workers=scan_workers,
+                    knowledge_ids=knowledge_ids,
+                    on_scan_progress=on_scan_progress,
+                )
+            except TypeError:
+                target_iter = self.iter_targets(course)
+            matched_jobs: set[str] = set()
+            for target in target_iter:
+                self._check_cancelled()
                 if wanted is not None and target.kind not in wanted:
+                    continue
+                if wanted_jobs and target.jobid not in wanted_jobs:
                     continue
                 if target.passed:
                     skipped_passed += 1
                     continue
                 batch.append((course, target))
+                if wanted_jobs:
+                    matched_jobs.add(target.jobid)
+                    if len(matched_jobs) >= len(wanted_jobs):
+                        break
             batch.sort(key=lambda pair: _plan_rank(pair[-1]))
             for pair in batch:
                 out.append(pair)
@@ -1085,30 +1358,33 @@ class ChaoxingVideoWriter:
         workers: int = 1,
         kinds: Sequence[str] | None = None,
         ramp: bool = False,
+        smart: bool = False,
+        speed: float | None = None,
     ) -> list[dict[str, Any]]:
         """跑一批课程。``limit`` > 0 时最多处理这么多个任务点。
 
-        ``work`` 是 :meth:`plan` 的结果（传了就省掉重新清点）；
-        ``on_step(done, total, target)`` 在每个任务点开跑前回调一次，给进度条用。
-
-        ``workers`` > 1 时用线程池并发上报。每个任务点都是「读一次状态 + 发一次上报」
-        的独立 GET，彼此没有先后依赖，所以并发在语义上是安全的；真正要小心的是
-        HTTP 出口（见 :meth:`_client`）和回调的顺序（``results`` 始终按 ``todo``
-        顺序排，不按完成顺序）。
-        逐分钟模式（``paced``）每一步之间要 sleep 几十秒，并发没有收益，强制串行；
-        逐分钟只对音视频有意义，非音视频任务点会按一次性上报处理。
+        ``workers`` > 1 时用线程池并发推进。无论是快速递进、智能降级还是真实心跳挂机
+        （``paced``），每个任务点彼此独立且大部分时间在等待网络或心跳窗口，并发多路
+        挂机可将真实时长总耗时压缩至 ``1/workers``。
         """
         todo = work if work is not None else self.plan(courses, limit=limit, kinds=kinds)
         total = len(todo)
         if not total:
             return []
-        workers = max(1, int(workers))
-        if paced and workers > 1:
-            self.log.info("逐分钟上报本来就是慢的，并发没有收益，按串行跑")
-            workers = 1
+        workers = max(1, min(8, int(workers)))
         if workers == 1:
-            return self._run_serial(todo, paced=paced, on_step=on_step, ramp=ramp)
-        return self._run_parallel(todo, paced=paced, on_step=on_step, workers=workers, ramp=ramp)
+            return self._run_serial(
+                todo, paced=paced, on_step=on_step, ramp=ramp, smart=smart, speed=speed
+            )
+        return self._run_parallel(
+            todo,
+            paced=paced,
+            on_step=on_step,
+            workers=workers,
+            ramp=ramp,
+            smart=smart,
+            speed=speed,
+        )
 
     def _run_serial(
         self,
@@ -1117,6 +1393,8 @@ class ChaoxingVideoWriter:
         paced: bool,
         on_step: Callable[[int, int, VideoTarget], None] | None,
         ramp: bool = False,
+        smart: bool = False,
+        speed: float | None = None,
     ) -> list[dict[str, Any]]:
         total = len(todo)
         results: list[dict[str, Any]] = []
@@ -1124,7 +1402,9 @@ class ChaoxingVideoWriter:
             if on_step is not None:
                 on_step(done, total, target)
             try:
-                results.append(self.report(target, paced=paced, ramp=ramp))
+                results.append(
+                    self.report(target, paced=paced, ramp=ramp, smart=smart, speed=speed)
+                )
             except (HttpError, WritebackError) as exc:
                 self.log.warn(f"  {target.label}: {exc}")
                 results.append(self._fail_row(target, str(exc)))
@@ -1140,9 +1420,15 @@ class ChaoxingVideoWriter:
         on_step: Callable[[int, int, VideoTarget], None] | None,
         workers: int,
         ramp: bool = False,
+        smart: bool = False,
+        speed: float | None = None,
     ) -> list[dict[str, Any]]:
         total = len(todo)
-        self.log.info(f"并发上报：{workers} 个线程，共 {total} 个任务点")
+        eff_speed = max(1.0, min(2.0, float(speed if speed is not None else self.speed)))
+        mode_tag = "智能降级" if smart else ("真实心跳" if paced else ("递进" if ramp else "直报"))
+        self.log.info(
+            f"多路并发上报：{workers} 个线程同时推进，共 {total} 个任务点（{mode_tag} · {eff_speed:g}x）"
+        )
         lock = threading.Lock()
         state = {"done": 0, "stopped": False}
         slots: list[dict[str, Any] | None] = [None] * total
@@ -1160,7 +1446,7 @@ class ChaoxingVideoWriter:
                         state["stopped"] = True
                     return
             try:
-                row = self.report(target, paced=paced, ramp=ramp)
+                row = self.report(target, paced=paced, ramp=ramp, smart=smart, speed=speed)
             except (HttpError, WritebackError) as exc:
                 self.log.warn(f"  {target.label}: {exc}")
                 row = self._fail_row(target, str(exc))

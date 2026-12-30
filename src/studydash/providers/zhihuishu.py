@@ -128,7 +128,7 @@ class ZhihuishuProvider(RpcProvider):
                 "platform_name": self.meta.name,
                 "source": "rpc",
                 "recruit_id": recruit_id,
-                "raw_keys": sorted(str(k) for k in raw.keys())[:40],
+                "raw_keys": sorted(str(k) for k in raw)[:40],
             },
         )
 

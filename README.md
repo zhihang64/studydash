@@ -1,12 +1,12 @@
 # studydash · 学习进度聚合看板
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Python](https://img.shields.io/badge/python-%E2%89%A53.10-3776AB.svg)](https://www.python.org/) [![Runtime deps](https://img.shields.io/badge/runtime%20deps-none-success.svg)](pyproject.toml) [![Version](https://img.shields.io/badge/version-3.0.0-informational.svg)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Python](https://img.shields.io/badge/python-%E2%89%A53.10-3776AB.svg)](https://www.python.org/) [![Runtime deps](https://img.shields.io/badge/runtime%20deps-none-success.svg)](pyproject.toml) [![Version](https://img.shields.io/badge/version-3.3.0-informational.svg)](CHANGELOG.md)
 
-> 多平台学习进度聚合看板 · 只读 · 本地运行 · 运行时零第三方依赖
+> 多平台学习进度聚合看板 · 默认只读 · 本地运行 · 运行时零第三方依赖
 
 把**不同平台**的学习进度、作业与截止时间读出来，聚合成一个本地页面。
 
-课程散在超星、中国大学 MOOC、智慧树，作业又散在各自的公告和作业页里——这门课
+课程散在超星学习通、中国大学 MOOC、头歌（EduCoder）、智慧树，作业又散在各自的公告和作业页里——这门课
 进度到哪了、哪几个 DDL 快到了，没人替你算。studydash 把这些读到一个页面上：
 整体进度、分项任务点、待办与逾期、DDL 时间轴、平台分布。
 
@@ -87,7 +87,7 @@
 
 **不是**：不是自动签到工具，也不提供代做/代考。v1 时期这个仓库是超星单平台的
 看板；v2 重写为多平台聚合器，取的是「自己的进度自己看全」这一半；v3 之后补上了
-可选的写能力（上报任务点、章节测验答题、刷学习次数，见 `CHANGELOG.md` 的「未发布」），
+可选的写能力（上报任务点、章节测验答题、刷学习次数，见 [CHANGELOG.md](CHANGELOG.md)），
 但默认是关闭的，要显式 `--apply` 或在页面上二次确认；签到、代做、批量注册仍然没有。
 
 ---
@@ -825,19 +825,19 @@ python -m ruff check .                         # 可选：装了 lint 依赖
 
 ## 版本与发布
 
-当前版本 **v3.1.0**，更新内容见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **v3.3.0**，更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
 **版本号只有一处源头**：`src/studydash/__init__.py` 的 `__version__`。
 `pyproject.toml` 动态读它，前端 `web/package.json` 与 exe 的 Windows 版本资源都由
-构建脚本填（`tools/version_info.tmpl.txt` 在打包时渲染成 `build/version_info.txt`）——
-不再有「三处手改走样」的问题。
+构建脚本填（`tools/build_web.ps1` 同步 `web/package.json`，`tools/version_info.tmpl.txt`
+在打包时渲染成 `build/version_info.txt`）——不再有「三处手改走样」的问题。
 
 发版：
 
 ```bash
-git commit -am "chore: 升到 v3.1.0"
-git tag -a v3.1.0 -m "v3.1.0"
-git push origin main v3.1.0
+git commit -am "chore: 升到 v3.3.0"
+git tag -a v3.3.0 -m "v3.3.0"
+git push origin main v3.3.0
 ```
 
 推 `v*` 标签会触发 [`.github/workflows/build-exe.yml`](.github/workflows/build-exe.yml)：
@@ -916,7 +916,7 @@ git push origin main v3.1.0
 
 `config.json` 含登录 Cookie，`data/` 含你账号的页面原文，`out/` 含课程名与 uid。
 三者都在 `.gitignore` 里，绝不提交。`studydash config` 输出默认脱敏，
-`Config.to_dict(redact=True)` 会把 cookie/token/password/secret/authorization
+`Config.to_dict(redact=True)` 会把 cookie/token/api_key/password/secret/authorization
 换掉。分享看板 HTML 前留意它内嵌了你的课程与账号信息。
 
 **关于登录**（`studydash login`）：

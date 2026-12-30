@@ -415,8 +415,8 @@ def test_cli_login_two_accounts_get_distinct_labels(tmp_path):
 
     home = tmp_path / "ws"
     base = ["--home", str(home), "login", "--source", "manual", "--no-check", "--no-fetch"]
-    assert main(base + ["--cookie", "_uid=1; _d=a"]) == 0
-    assert main(base + ["--cookie", "_uid=2; _d=b"]) == 0
+    assert main([*base, "--cookie", "_uid=1; _d=a"]) == 0
+    assert main([*base, "--cookie", "_uid=2; _d=b"]) == 0
     data = json.loads((home / "config.json").read_text(encoding="utf-8"))
     labels = [a["label"] for a in data["accounts"]]
     assert labels == ["默认（1）", "默认（2）"]
@@ -652,3 +652,63 @@ def test_qr_callbacks_dedupe_the_server_message(capsys):
     on_tick({"mes": ""})
     on_tick({})
     assert capsys.readouterr().out == ""
+
+
+def test_qrlogin_session_cookie_merges_cross_subdomain_cookies():
+    """超星课程、阅读、统计分布在多个子域下，session_cookie 不能只取单个子域而丢掉其它子域的专用 Cookie。"""
+    from studydash import qrlogin
+
+    class MultiSubdomainClient:
+        def cookie_header(self, url: str = "") -> str:
+            if "i.chaoxing.com" in url:
+                return "_uid=1001; vc3=tok_a"
+            if "mooc2-ans.chaoxing.com" in url:
+                return "_uid=1001; mooc2_sid=tok_b"
+            return ""
+
+        def jar_cookies(self):
+            return [("_uid", "1001"), ("vc3", "tok_a"), ("mooc2_sid", "tok_b"), ("zhibo_sid", "tok_c")]
+
+    merged = qrlogin.session_cookie(MultiSubdomainClient())  # type: ignore[arg-type]
+    assert "_uid=1001" in merged
+    assert "vc3=tok_a" in merged
+    assert "mooc2_sid=tok_b" in merged
+    assert "zhibo_sid=tok_c" in merged
+
+
+def test_chaoxing_browser_and_live_cookies_keep_subdomain_entries(monkeypatch):
+    """回归：超星在浏览器/CDP 里的 Cookie 会散落在 .chaoxing.com、i.chaoxing.com、mooc2-ans.chaoxing.com。"""
+    from studydash import browsers, cdp
+
+    fake_cookies = [
+        browsers.Cookie("_uid", "1001", ".chaoxing.com", "/"),
+        browsers.Cookie("_d", "170000", "passport2.chaoxing.com", "/"),
+        browsers.Cookie("mooc2_sid", "m2", "mooc2-ans.chaoxing.com", "/"),
+    ]
+    monkeypatch.setattr(browsers, "read_cookies", lambda *_a, **_kw: list(fake_cookies))
+    header, _ = browsers.chaoxing_cookie("edge")
+    assert "_uid=1001" in header
+    assert "_d=170000" in header
+    assert "mooc2_sid=m2" in header
+
+    class DummyLaunched:
+        port = 19222
+        profile_root = "C:/tmp/profile"
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cdp, "launch", lambda *_a, **_kw: DummyLaunched())
+    monkeypatch.setattr(
+        cdp,
+        "cookies_via_cdp",
+        lambda _port: [
+            {"name": "_uid", "value": "1001", "domain": "i.chaoxing.com", "path": "/"},
+            {"name": "_d", "value": "170000", "domain": "passport2.chaoxing.com", "path": "/"},
+            {"name": "mooc1_sid", "value": "m1", "domain": "mooc1.chaoxing.com", "path": "/"},
+        ],
+    )
+    live_header = login.from_live(browser="edge", poll=0.0, timeout=1.0)
+    assert "_uid=1001" in live_header
+    assert "_d=170000" in live_header
+    assert "mooc1_sid=m1" in live_header

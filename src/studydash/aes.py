@@ -17,11 +17,11 @@ from __future__ import annotations
 import base64
 
 __all__ = [
+    "BLOCK_SIZE",
     "AesError",
     "encrypt_cbc",
     "encrypt_cbc_b64",
     "pkcs7_pad",
-    "BLOCK_SIZE",
 ]
 
 BLOCK_SIZE = 16

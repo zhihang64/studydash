@@ -17,7 +17,6 @@ from studydash.store import (
     read_json,
 )
 
-
 # --------------------------------------------------------------------------- #
 # 工作区
 # --------------------------------------------------------------------------- #
@@ -69,7 +68,7 @@ def test_read_json_corrupt_raises_with_the_path(tmp_path):
 def test_read_json_tolerates_bom(tmp_path):
     """Windows 记事本存出来的 UTF-8 带 BOM，不该读不了。"""
     p = tmp_path / "bom.json"
-    p.write_bytes(b"\xef\xbb\xbf" + '{"a": 1}'.encode())
+    p.write_bytes(b"\xef\xbb\xbf" + b'{"a": 1}')
     assert read_json(p) == {"a": 1}
 
 
@@ -151,6 +150,48 @@ def test_cookie_never_appears_in_redacted_output(tmp_path):
     path = tmp_path / "shared.json"
     cfg.save(path, redact=True)
     assert "秘密" not in path.read_text(encoding="utf-8")
+
+
+def test_llm_api_key_and_tiku_token_never_appear_in_redacted_output(tmp_path):
+    """v3.2 新增的 llm.api_key 与 tiku.token 在脱敏输出与 redact=True 保存时绝不能明文泄漏。"""
+    from studydash.llm import LLMSettings
+    from studydash.tiku import TikuSettings
+
+    cfg = Config(
+        accounts=[AccountConfig(platform="chaoxing", cookie="_uid=1; _d=secret_cookie")],
+        tiku=TikuSettings(token="tk-SECRET-TOKEN-9999"),
+        llm=LLMSettings(base_url="https://api.deepseek.com/v1", api_key="sk-SECRET-KEY-8888"),
+    )
+    redacted_blob = json.dumps(cfg.redacted(), ensure_ascii=False)
+    assert "sk-SECRET-KEY-8888" not in redacted_blob
+    assert "tk-SECRET-TOKEN-9999" not in redacted_blob
+    assert "secret_cookie" not in redacted_blob
+
+    dict_blob = json.dumps(cfg.to_dict(redact=True), ensure_ascii=False)
+    assert "sk-SECRET-KEY-8888" not in dict_blob
+    assert "tk-SECRET-TOKEN-9999" not in dict_blob
+
+    path = tmp_path / "shared-llm.json"
+    cfg.save(path, redact=True)
+    saved_text = path.read_text(encoding="utf-8")
+    assert "sk-SECRET-KEY-8888" not in saved_text
+    assert "tk-SECRET-TOKEN-9999" not in saved_text
+
+
+def test_find_account_prefers_enabled_with_cookie_and_honours_label():
+    """同平台多账号：停用第一个账号后，选号必须挑启用中的账号，显式传 label 则按 label 精确匹配。"""
+    cfg = Config(
+        accounts=[
+            AccountConfig(platform="chaoxing", label="大号", enabled=False, cookie="_uid=111"),
+            AccountConfig(platform="chaoxing", label="小号", enabled=True, cookie="_uid=222"),
+        ]
+    )
+    picked = cfg.find_account("chaoxing")
+    assert picked is not None and picked.label == "小号"
+
+    by_label = cfg.find_account("chaoxing", label="大号")
+    assert by_label is not None and by_label.label == "大号"
+    assert cfg.find_account("chaoxing", label="不存在") is None
 
 
 def test_redacted_scrubs_nested_sensitive_keys():

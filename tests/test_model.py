@@ -6,12 +6,11 @@
 
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import timedelta
 
 import pytest
 
 from studydash.model import (
-    Assignment,
     Course,
     Progress,
     classify,
@@ -24,7 +23,6 @@ from studydash.model import (
 )
 
 from .conftest import make_assignment, make_course
-
 
 # --------------------------------------------------------------------------- #
 # 日期解析

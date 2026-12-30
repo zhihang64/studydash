@@ -21,14 +21,16 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from studydash import __version__  # noqa: E402
-from studydash.providers import AccountConfig, AuthError, ProviderError  # noqa: E402
-from studydash.store import Config, Workspace  # noqa: E402
-from studydash.web import app as app_mod  # noqa: E402
-from studydash.web import errors, operations, security, state as state_mod, tasks as tasks_mod  # noqa: E402
-from studydash.web.app import _safe_join, create_app, render_index  # noqa: E402
+from studydash import __version__
+from studydash.providers import AccountConfig, AuthError, ProviderError
+from studydash.store import Config, Workspace
+from studydash.web import app as app_mod
+from studydash.web import errors, operations, security
+from studydash.web import state as state_mod
+from studydash.web import tasks as tasks_mod
+from studydash.web.app import _safe_join, create_app, render_index
 
 # --------------------------------------------------------------------------- #
 # 夹具
@@ -165,10 +167,10 @@ def test_api_error_allows_status_override():
 
 
 def test_to_api_error_maps_the_interesting_exceptions():
+    from studydash.browsers import BrowserError
     from studydash.http import HttpError, ReadOnlyError
     from studydash.login import LoginError
     from studydash.passlogin import CaptchaRequired, TwoFactorRequired
-    from studydash.browsers import BrowserError
 
     assert errors.to_api_error(AuthError("会话过期了")).code == "auth_error"
     assert errors.to_api_error(CaptchaRequired("要验证码")).code == "captcha_required"
@@ -549,6 +551,115 @@ def test_settings_patch_merges_http_instead_of_replacing(client, auth):
     assert after["user_agent"] == before["user_agent"]
 
 
+def test_settings_patch_and_test_llm_preserve_masked_secrets_and_allow_clear(client, auth, monkeypatch):
+    """回传打码值「已配置（尾号 xxxx）」必须保留已存密钥，显式传空串则允许清除已存密钥。"""
+    saved = client.patch(
+        "/api/settings",
+        headers=auth,
+        json={
+            "llm": {"base_url": "https://api.deepseek.com/v1", "api_key": "sk-real-9876"},
+            "tiku": {"token": "tk-real-5432", "cover_rate": 0.8},
+        },
+    ).json()
+    assert saved["llm"]["key_set"] is True
+    assert saved["tiku"]["token_set"] is True
+    masked_llm_key = saved["llm"]["api_key"]
+    masked_tiku_tok = saved["tiku"]["token"]
+
+    # 1) 回传打码串改其他字段 -> 真密钥绝对不能被清空
+    updated = client.patch(
+        "/api/settings",
+        headers=auth,
+        json={
+            "llm": {"api_key": masked_llm_key, "model": "deepseek-reasoner"},
+            "tiku": {"token": masked_tiku_tok, "cover_rate": 0.9},
+        },
+    ).json()
+    assert updated["llm"]["key_set"] is True
+    assert updated["tiku"]["token_set"] is True
+    cfg = client.app.state.studydash.config()
+    assert cfg.llm.api_key == "sk-real-9876"
+    assert cfg.tiku.token == "tk-real-5432"
+
+    # 2) 试连大模型传打码串 -> 应当复用已保存的真 key
+    seen_keys: list[str] = []
+    from studydash.tiku import TikuReply
+
+    def fake_query(self, question: str):
+        seen_keys.append(self.api_key)
+        return TikuReply(answer="2")
+
+    monkeypatch.setattr("studydash.llm.LLMClient.query", fake_query)
+    probe_res = client.post(
+        "/api/settings/llm/test",
+        headers=auth,
+        json={"api_key": masked_llm_key},
+    ).json()
+    assert probe_res["ok"] is True
+    assert seen_keys == ["sk-real-9876"]
+
+    # 3) 显式传空串 -> 允许用户在网页端清除已保存的密钥
+    cleared = client.patch(
+        "/api/settings",
+        headers=auth,
+        json={"llm": {"api_key": ""}, "tiku": {"token": ""}},
+    ).json()
+    assert cleared["llm"]["key_set"] is False
+    assert cleared["tiku"]["token_set"] is False
+    cfg2 = client.app.state.studydash.config()
+    assert cfg2.llm.api_key == ""
+    assert cfg2.tiku.token == ""
+
+
+def test_multi_account_selection_skips_disabled_account_and_supports_label(home):
+    """停用大号、启用小号时，写操作与单账号抓取必须选中启用中的小号，也支持按 label 点名。"""
+    cfg = Config(
+        accounts=[
+            AccountConfig(platform="chaoxing", label="大号", enabled=False, cookie="_uid=111; _d=old"),
+            AccountConfig(platform="chaoxing", label="小号", enabled=True, cookie="_uid=222; _d=new"),
+        ]
+    )
+    picked = operations._chaoxing_account(cfg, "chaoxing")
+    assert picked.label == "小号"
+    assert "_uid=222" in picked.cookie
+
+    explicit = operations._chaoxing_account(cfg, "chaoxing", label="大号")
+    assert explicit.label == "大号"
+
+
+def test_op_writeback_single_course_does_not_run_full_account_aggregate(home, monkeypatch):
+    """课程卡点单门课上报时，只应拉轻量课程目录定位该课，绝不能调 aggregate 把全账号所有课的进度和作业重抓一遍。"""
+    from studydash.model import Course
+
+    cfg = Config(
+        accounts=[AccountConfig(platform="chaoxing", label="默认", enabled=True, cookie="_uid=1; _d=2")]
+    )
+    cfg.save(home / "config.json")
+
+    monkeypatch.setattr(
+        operations,
+        "aggregate",
+        lambda *a, **k: pytest.fail("单门课 writeback 不该调用全量 aggregate()"),
+    )
+    monkeypatch.setattr(
+        "studydash.providers.chaoxing.ChaoxingProvider.fetch_course_list",
+        lambda self: [
+            Course(id="101", name="课A", platform="chaoxing", extra={"class_id": "c1", "cpi": "p1"}),
+            Course(id="102", name="课B", platform="chaoxing", extra={"class_id": "c2", "cpi": "p2"}),
+        ],
+    )
+    monkeypatch.setattr("studydash.writeback.ChaoxingVideoWriter.mission_counts", lambda self, c: (1, 5))
+    monkeypatch.setattr("studydash.writeback.ChaoxingVideoWriter.plan", lambda self, cs, **k: [])
+
+    app_state = state_mod.AppState.create(home=home)
+    mgr = tasks_mod.TaskManager()
+    task = mgr.create("writeback", {"course_id": "102"}, None)
+    rep = tasks_mod.Reporter(mgr, task)
+
+    res = operations.op_writeback(app_state, rep, {"course_id": "102", "apply": False})
+    assert list(res["mission"]["before"].keys()) == ["102"]
+
+
 def test_accounts_crud(client, auth):
     assert client.get("/api/accounts", headers=auth).json()["accounts"] == []
 
@@ -650,7 +761,7 @@ def test_create_and_read_back_a_real_task(client, auth, monkeypatch):
     assert cfg["accounts"][0]["label"] == "默认（777）"
 
 
-def home_of(client) -> "object":
+def home_of(client) -> object:
     from pathlib import Path
 
     return Path(client.app.state.studydash.workspace.root) / "config.json"

@@ -26,13 +26,7 @@ onApiFailure((error: ApiError) => {
       body: 'studydash 每次启动都会重新生成一个访问令牌，所以重启之后旧页面就用不了了。这不是出错，刷新一下就好。',
       action: '刷新页面',
     })
-    return
   }
-  reportFatal({
-    title: error.message || '请求没成功',
-    body: error.hint || '后端返回了一个说不上来的结果。看命令行窗口里的日志可能更快。',
-    action: error.hint ? '' : '刷新页面',
-  })
 })
 
 const app = createApp(App)

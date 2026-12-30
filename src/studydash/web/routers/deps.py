@@ -63,6 +63,10 @@ def settings_view(state: AppState, config: Any) -> dict[str, Any]:
         "http": config.http.to_dict(),
         "tiku": config.tiku.masked(),
         "llm": config.llm.masked(),
-        "ui": {"theme": config.theme(), "alert_days": config.alert_days()},
+        "ui": {
+            "theme": config.theme(),
+            "alert_days": config.alert_days(),
+            "auto_sync_minutes": config.auto_sync_minutes(),
+        },
         "keep_raw": bool(config.keep_raw),
     }

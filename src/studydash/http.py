@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import http.cookiejar
 import json as _json
@@ -26,10 +27,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
 
-__all__ = ["HttpClient", "Response", "HttpError", "ReadOnlyError", "DEFAULT_UA"]
+__all__ = ["DEFAULT_UA", "HttpClient", "HttpError", "ReadOnlyError", "Response"]
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -162,7 +164,7 @@ class HttpClient:
         self.delay = max(0.0, float(delay))
         self.user_agent = user_agent or DEFAULT_UA
         self.referer = referer
-        self.extra_headers = {k: v for k, v in (headers or {}).items()}
+        self.extra_headers = dict(headers or {})
         self.retries = max(0, int(retries))
         self.trace_limit = max(1, int(trace_limit))
         self.query_endpoints = validate_query_endpoints(query_endpoints)
@@ -393,10 +395,8 @@ class HttpClient:
                     return response
             except urllib.error.HTTPError as exc:            # 4xx / 5xx
                 body = b""
-                try:
+                with contextlib.suppress(Exception):          # pragma: no cover
                     body = exc.read()
-                except Exception:                             # pragma: no cover
-                    pass
                 last = HttpError(url, exc.reason or "HTTP error", exc.code)
                 self._record(
                     HttpTrace(

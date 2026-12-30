@@ -17,11 +17,12 @@ POST 调用。
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Iterable
+from collections.abc import Iterable
+from typing import Any, ClassVar
 
 from ..http import ReadOnlyError
 from ..model import Course
-from .base import AuthError, Provider
+from .base import Provider
 
 __all__ = ["RpcProvider", "find_lists", "walk_dicts"]
 
@@ -74,7 +75,7 @@ class RpcProvider(Provider):
                 continue
             try:
                 courses = self.parse(note, url, payload)
-            except Exception as exc:                        # noqa: BLE001 - 解析脏数据不该崩
+            except Exception as exc:
                 self.log.warn(f"{self.meta.name}: 解析 {note} 失败: {exc}")
                 continue
             if courses:

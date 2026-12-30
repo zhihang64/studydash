@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from ..model import Course, Progress, Assignment, now
+from ..model import Assignment, Course, Progress, now
 from .base import Provider, ProviderMeta, register
 
 

@@ -196,6 +196,20 @@ def test_finish_refuses_to_pretend_success_without_a_token():
         mooclogin._finish(FakeClient(lambda _u, _p: FakeResponse()), "")
 
 
+def test_mooc_session_cookie_merges_icourse_and_163_urs_cookies():
+    """网易 URS 登录态常种在 .163.com，只取 www.icourse163.org 会漏掉 URS Cookie。"""
+    class UrsClient:
+        def cookie_header(self, _url: str = "") -> str:
+            return "NTESSTUDYSI=csrf123"
+
+        def jar_cookies(self):
+            return [("NTESSTUDYSI", "csrf123"), ("NTES_SESS", "urs_secret")]
+
+    merged = mooclogin.session_cookie(UrsClient())  # type: ignore[arg-type]
+    assert "NTESSTUDYSI=csrf123" in merged
+    assert "NTES_SESS=urs_secret" in merged
+
+
 # --------------------------------------------------------------------------- #
 # 登录态自检
 # --------------------------------------------------------------------------- #
@@ -203,7 +217,7 @@ def test_finish_refuses_to_pretend_success_without_a_token():
 class FakeHttp:
     """顶替 studydash.http.HttpClient。"""
 
-    last: "FakeHttp | None" = None
+    last: FakeHttp | None = None
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -328,7 +342,9 @@ def test_mooc_timeout_maps_to_login_timeout_not_a_platform_failure():
 
 def test_web_login_qr_picks_the_mooc_protocol_for_icourse163(tmp_path, monkeypatch):
     """回归：选了 MOOC 却弹超星的码，MOOC App 扫不了。"""
-    from studydash.web import operations, state as state_mod, tasks as tasks_mod
+    from studydash.web import operations
+    from studydash.web import state as state_mod
+    from studydash.web import tasks as tasks_mod
 
     called = {}
 
@@ -356,7 +372,9 @@ def test_web_login_qr_picks_the_mooc_protocol_for_icourse163(tmp_path, monkeypat
 
 
 def test_web_password_login_refuses_mooc_instead_of_calling_chaoxing(tmp_path):
-    from studydash.web import operations, state as state_mod, tasks as tasks_mod
+    from studydash.web import operations
+    from studydash.web import state as state_mod
+    from studydash.web import tasks as tasks_mod
     from studydash.web.errors import ApiError
 
     app_state = state_mod.AppState.create(home=tmp_path / "ws")
@@ -385,7 +403,9 @@ def test_each_platform_declares_whether_login_is_really_implemented():
 
 def test_web_login_qr_refuses_a_platform_without_login_support(tmp_path):
     """回归：选智慧树也不该偷偷跑超星的扫码。"""
-    from studydash.web import operations, state as state_mod, tasks as tasks_mod
+    from studydash.web import operations
+    from studydash.web import state as state_mod
+    from studydash.web import tasks as tasks_mod
     from studydash.web.errors import ApiError
 
     app_state = state_mod.AppState.create(home=tmp_path / "ws")
@@ -397,4 +417,43 @@ def test_web_login_qr_refuses_a_platform_without_login_support(tmp_path):
         operations.op_login_qr(app_state, rep, {"platform": "zhihuishu"})
     assert caught.value.code == "invalid_request"
     assert "登录" in caught.value.message
+
+
+def test_icourse163_browser_and_live_cookies_keep_163_urs_entries(monkeypatch):
+    """回归：MOOC 的网易 URS 登录态常落在 .163.com，从浏览器或 CDP 取会话时不能被 www.icourse163.org 过滤掉。"""
+    from studydash import browsers, cdp
+
+    fake_cookies = [
+        browsers.Cookie("NTESSTUDYSI", "csrf_tok", "www.icourse163.org", "/"),
+        browsers.Cookie("NTES_SESS", "urs_tok", ".163.com", "/"),
+    ]
+    monkeypatch.setattr(browsers, "read_cookies", lambda *_a, **_kw: list(fake_cookies))
+    header, _ = browsers.icourse163_cookie("edge")
+    assert "NTESSTUDYSI=csrf_tok" in header
+    assert "NTES_SESS=urs_tok" in header
+
+    class DummyLaunched:
+        port = 19223
+        profile_root = "C:/tmp/mooc-profile"
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cdp, "launch", lambda *_a, **_kw: DummyLaunched())
+    monkeypatch.setattr(
+        cdp,
+        "cookies_via_cdp",
+        lambda _port: [
+            {"name": "NTESSTUDYSI", "value": "csrf_tok", "domain": "www.icourse163.org", "path": "/"},
+            {"name": "NTES_SESS", "value": "urs_tok", "domain": ".163.com", "path": "/"},
+        ],
+    )
+    monkeypatch.setattr(
+        mooclogin,
+        "check",
+        lambda ck: Session(cookie=ck, source="live", ok=("NTES_SESS=urs_tok" in ck), message="ok"),
+    )
+    live_header = mooclogin.from_live(browser="edge", poll=0.0, timeout=1.0)
+    assert "NTESSTUDYSI=csrf_tok" in live_header
+    assert "NTES_SESS=urs_tok" in live_header
 

@@ -17,6 +17,7 @@ import OnboardingCard from '@/components/OnboardingCard.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import PlatformChip from '@/components/PlatformChip.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
+import ReloginModal from '@/components/ReloginModal.vue'
 import WritebackPanel from '@/components/WritebackPanel.vue'
 import { toast } from '@/composables/useToast'
 import { useAccountsStore } from '@/stores/accounts'
@@ -40,32 +41,64 @@ const overview = computed(() => dash.overview)
 
 const avgText = computed(() => {
   const value = overview.value?.avg_progress
-  if (dash.measuredCourses.length === 0 && (overview.value?.has_progress ?? true) === false) {
+  if (overview.value?.has_progress === false || dash.measuredCourses.length === 0) {
     return { text: '—', hint: '数据源没有给出任何进度信息' }
   }
-  if (!value) return { text: '—', hint: '还没有可以计算进度的课程' }
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return { text: '—', hint: '还没有可以计算进度的课程' }
+  }
   return { text: percentText(value, 1, '—'), hint: '' }
 })
 
-/** 「最要紧的几件」：后端已经排好序，这里只截前几条。 */
+const selectedPlatformName = computed(() => {
+  if (!dash.platformFilter) return ''
+  return (
+    dash.platformCards.find((c) => c.id === dash.platformFilter)?.name ||
+    catalog.fullName(dash.platformFilter)
+  )
+})
+
+/** 「最要紧的几件」：后端已经排好序，这里响应平台筛选并截前几条。 */
 const urgent = computed<AssignmentView[]>(() =>
-  dash.timeline.filter((a) => a.state === 'overdue' || a.state === 'urgent').slice(0, 6),
+  dash.timeline
+    .filter(
+      (a) =>
+        (!dash.platformFilter || a.platform === dash.platformFilter) &&
+        (a.state === 'overdue' || a.state === 'urgent'),
+    )
+    .slice(0, 6),
 )
 
 /**
  * 「进度告急」：有数据、且还没学完的课，按进度从低到高取前 4 门。
  *
- * 两个都不能省：
- *  - **必须真排序**。之前直接 `filter(has_data).slice(0,4)`，标题写着「进度最低的
- *    几门」，实际给的是原始顺序，0% 后面跟着一串 100%；
- *  - **必须排除已学完的**。100% 的课挂在「告急」里只会让人以为自己漏看了什么。
+ * 直接读 `dash.courses`（而不是受课程页搜索框污染的 `visibleCourses`），
+ * 同时响应总览页上的平台卡筛选。
  */
 const behind = computed(() =>
-  dash.visibleCourses
-    .filter((c) => c.has_data && (c.ratio ?? 0) < 1)
+  dash.courses
+    .filter(
+      (c) =>
+        (!dash.platformFilter || c.platform === dash.platformFilter) &&
+        c.has_data &&
+        (c.ratio ?? 0) < 1,
+    )
     .sort((a, b) => (a.ratio ?? 0) - (b.ratio ?? 0))
     .slice(0, 4),
 )
+
+function courseLink(course: { platform: string; id: string; key?: string }) {
+  return {
+    path: `/courses/${encodeURIComponent(course.platform)}/${encodeURIComponent(course.id)}`,
+    query: course.key ? { key: course.key } : undefined,
+  }
+}
+
+async function tryDemo(): Promise<void> {
+  const ok = await dash.loadDemo()
+  if (ok) toast.ok('已载入演示数据', '可以四处点点看效果；绑定真实账号后同步即可替换。')
+  else toast.error('载入演示数据失败', dash.error || '请稍后重试')
+}
 
 const fetching = computed(() =>
   tasks.active.some((t) => t.kind === 'fetch'),
@@ -97,6 +130,16 @@ async function fetchNow(): Promise<void> {
 
 /** 上报面板开着没有。这是全站唯一会写平台数据的地方。 */
 const writebackOpen = ref(false)
+/** 原地一键重登弹窗状态（失效账号不用切页重填）。 */
+const reloginOpen = ref(false)
+const reloginPlatform = ref('chaoxing')
+const reloginLabel = ref('')
+
+function openRelogin(platform: string, label: string): void {
+  reloginPlatform.value = platform
+  reloginLabel.value = label
+  reloginOpen.value = true
+}
 
 /** 有没有学习通账号——没有的话按钮点了也只能弹一句提示。 */
 const canWriteback = computed(() => accounts.has('chaoxing'))
@@ -160,6 +203,12 @@ defineExpose({ fetchNow })
     </header>
 
     <WritebackPanel :open="writebackOpen" @close="writebackOpen = false" />
+    <ReloginModal
+      :open="reloginOpen"
+      :platform="reloginPlatform"
+      :label="reloginLabel"
+      @close="reloginOpen = false"
+    />
 
     <!-- 新用户引导：状态驱动，全做完了自己消失 -->
     <OnboardingCard />
@@ -179,8 +228,31 @@ defineExpose({ fetchNow })
       tone="danger"
       :title="`${accounts.broken.length} 个账号这次没取到数据`"
       :body="accounts.broken.map((a) => `${catalog.fullName(a.platform)}：${a.message || '没有说明'}`).join('；')"
-      fix="会话可能过期了，去账号页重新登录。"
-    />
+      fix="会话可能过期了，点下方按钮直接原地重新登录。"
+    >
+      <div class="row" style="margin-top: var(--s-2)">
+        <button
+          v-for="acc in accounts.broken"
+          :key="`${acc.platform}:${acc.label}`"
+          type="button"
+          class="btn btn--sm btn--primary"
+          @click="openRelogin(acc.platform, acc.label || '')"
+        >
+          一键重登：{{ catalog.label(acc.platform) }} · {{ acc.label || '默认' }}
+        </button>
+      </div>
+    </NoteBanner>
+
+    <NoteBanner
+      v-if="dash.error"
+      tone="danger"
+      title="读取看板数据失败"
+      :body="dash.error"
+    >
+      <button type="button" class="btn btn--sm" style="margin-top: var(--s-2)" @click="dash.load()">
+        重新加载
+      </button>
+    </NoteBanner>
 
     <!-- 加载中：先把版面撑住，别让页面先空着再突然冒出一整屏 -->
     <PageSkeleton
@@ -195,9 +267,14 @@ defineExpose({ fetchNow })
       v-else-if="!dash.hasData"
       icon="◎"
       title="还没有采集到任何课程"
-      body="先绑定你的学习账号，再点右上角的「同步课程」。"
+      body="先绑定你的学习账号，再点右上角的「同步课程」；也可以先载入内置演示数据体验界面。"
     >
-      <RouterLink class="btn btn--primary" to="/accounts">绑定账号</RouterLink>
+      <div class="row">
+        <RouterLink class="btn btn--primary" to="/accounts">绑定账号</RouterLink>
+        <button type="button" class="btn" :disabled="dash.loadingDemo" @click="tryDemo">
+          {{ dash.loadingDemo ? '正在生成…' : '载入演示数据' }}
+        </button>
+      </div>
     </EmptyState>
 
     <template v-else>
@@ -224,9 +301,24 @@ defineExpose({ fetchNow })
         <header class="card__head">
           <h2 id="platforms-title" class="card__title">
             平台分布
-            <span class="card__hint">点一个看它的待办</span>
+            <span class="card__hint">
+              <template v-if="selectedPlatformName">已筛选「{{ selectedPlatformName }}」· 再次点击可取消</template>
+              <template v-else>点一个平台可筛选下方待办与告急课程</template>
+            </span>
           </h2>
-          <RouterLink class="btn btn--ghost btn--sm" to="/timeline">看待办时间线</RouterLink>
+          <div class="row">
+            <button
+              v-if="dash.platformFilter"
+              type="button"
+              class="btn btn--ghost btn--sm"
+              @click="dash.platformFilter = ''"
+            >
+              显示全部平台
+            </button>
+            <RouterLink class="btn btn--ghost btn--sm" to="/timeline">
+              {{ selectedPlatformName ? `去看「${selectedPlatformName}」全部待办` : '看待办时间线' }}
+            </RouterLink>
+          </div>
         </header>
 
         <div v-if="!dash.platformCards.length" class="faint">没有平台数据。</div>
@@ -296,13 +388,20 @@ defineExpose({ fetchNow })
         <header class="card__head">
           <h2 id="behind-title" class="card__title">
             进度告急
-            <span class="card__hint">有数据、进度最低的几门</span>
+            <span class="card__hint">
+              {{ selectedPlatformName ? `${selectedPlatformName} · ` : '' }}有数据、进度最低的几门（点击查看详情）
+            </span>
           </h2>
           <RouterLink class="btn btn--ghost btn--sm" to="/courses">全部课程</RouterLink>
         </header>
 
         <div class="behind">
-          <article v-for="course in behind" :key="course.platform + course.id" class="behind__item">
+          <RouterLink
+            v-for="course in behind"
+            :key="course.key || course.platform + course.id"
+            class="behind__item"
+            :to="courseLink(course)"
+          >
             <div class="behind__head">
               <PlatformChip :platform="course.platform" :name="course.platform_name" size="sm" />
               <span class="behind__name truncate" :title="course.name">{{ course.name }}</span>
@@ -314,7 +413,7 @@ defineExpose({ fetchNow })
               <span v-else-if="course.pending">{{ course.pending }} 项待办</span>
               <span v-else>没有待办</span>
             </p>
-          </article>
+          </RouterLink>
         </div>
       </section>
     </template>
@@ -458,6 +557,17 @@ defineExpose({ fetchNow })
   border: 1px solid var(--border-subtle);
   border-radius: var(--r-sm);
   background: var(--surface-2);
+  color: inherit;
+  text-decoration: none;
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.behind__item:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  text-decoration: none;
 }
 
 .behind__head {

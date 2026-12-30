@@ -13,7 +13,8 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from ...aggregate import build_payload, course_key, demo_courses, filter_payload
-from ..errors import ApiError
+from ...services import preview_course_quizzes, preview_course_targets, refresh_single_course
+from ..errors import ApiError, to_api_error
 from ..state import AppState
 from .deps import get_state
 
@@ -24,6 +25,32 @@ class HiddenCourseIn(BaseModel):
     """只收一个课程键（``平台:课程id:学期id``），课程信息以已抓取的数据为准。"""
 
     key: str
+
+
+class CourseRefreshIn(BaseModel):
+    platform: str
+    course_id: str
+    course_key: str = ""
+    label: str = ""
+
+
+class TargetPreviewIn(BaseModel):
+    platform: str = "chaoxing"
+    course_id: str
+    label: str = ""
+    kinds: list[str] = []
+    force: bool = False
+    max_chapters: int = 25
+    chapter_offset: int = 0
+
+
+class QuizPreviewIn(BaseModel):
+    platform: str = "chaoxing"
+    course_id: str
+    label: str = ""
+    solve: bool = False
+    engine: str = "auto"
+    job_ids: list[str] = []
 
 
 def _require_payload(state: AppState) -> dict[str, Any]:
@@ -132,3 +159,98 @@ def unhide_course(key: str, state: AppState = Depends(get_state)) -> dict[str, A
         state.save_config(cfg)
     # 已经不在隐藏列表里也返回 200：这是个幂等操作，前端不需要处理「重复取消」。
     return _hidden_reply(_visible(state, full))
+
+
+@router.post("/courses/refresh", summary="快速刷新单门课程并局部更新看板")
+def refresh_course(
+    body: CourseRefreshIn, state: AppState = Depends(get_state)
+) -> dict[str, Any]:
+    platform = (body.platform or "").strip()
+    course_id = (body.course_id or "").strip()
+    if not platform or not course_id:
+        raise ApiError("invalid_request", "缺少 platform 或 course_id")
+    cfg = state.config()
+    try:
+        updated, full = refresh_single_course(
+            state.workspace,
+            cfg,
+            platform=platform,
+            course_id=course_id,
+            course_key_hint=(body.course_key or "").strip(),
+            label=(body.label or "").strip(),
+        )
+    except ValueError as exc:
+        raise ApiError("invalid_request", str(exc)) from exc
+    except LookupError as exc:
+        raise ApiError("not_found", str(exc)) from exc
+    except Exception as exc:
+        raise to_api_error(exc) from exc
+
+    if state.db is not None and platform == "chaoxing":
+        state.db.invalidate_cache("targets:")
+    visible = _visible(state, full)
+    return {
+        "course": updated,
+        "overview": visible.get("overview") or {},
+        "generated_at": (visible.get("meta") or {}).get("generated_at"),
+    }
+
+
+@router.post("/courses/preview/targets", summary="只读扫描单门超星课的任务点清单")
+def preview_targets(
+    body: TargetPreviewIn, state: AppState = Depends(get_state)
+) -> dict[str, Any]:
+    platform = (body.platform or "chaoxing").strip()
+    if platform != "chaoxing":
+        raise ApiError("invalid_request", "目前仅超星课程支持任务点扫描与上报")
+    course_id = (body.course_id or "").strip()
+    if not course_id:
+        raise ApiError("invalid_request", "缺少 course_id")
+    cfg = state.config()
+    account = cfg.find_account("chaoxing", label=(body.label or "").strip())
+    if account is None or not account.cookie.strip():
+        raise ApiError("auth_error", "没有已登录的超星账号", hint="先去「账号」页扫码登录。")
+    try:
+        return preview_course_targets(
+            account,
+            cfg.http,
+            course_id=course_id,
+            kinds=body.kinds or None,
+            force=bool(body.force),
+            max_chapters=max(0, int(body.max_chapters)),
+            chapter_offset=max(0, int(body.chapter_offset)),
+            store=state.db,
+        )
+    except LookupError as exc:
+        raise ApiError("not_found", str(exc)) from exc
+    except Exception as exc:
+        raise to_api_error(exc) from exc
+
+
+@router.post("/courses/preview/quizzes", summary="只读扫描单门超星课的章节测验与试答预览")
+def preview_quizzes(
+    body: QuizPreviewIn, state: AppState = Depends(get_state)
+) -> dict[str, Any]:
+    platform = (body.platform or "chaoxing").strip()
+    if platform != "chaoxing":
+        raise ApiError("invalid_request", "目前仅超星课程支持章节测验预览")
+    course_id = (body.course_id or "").strip()
+    if not course_id:
+        raise ApiError("invalid_request", "缺少 course_id")
+    cfg = state.config()
+    account = cfg.find_account("chaoxing", label=(body.label or "").strip())
+    if account is None or not account.cookie.strip():
+        raise ApiError("auth_error", "没有已登录的超星账号", hint="先去「账号」页扫码登录。")
+    try:
+        return preview_course_quizzes(
+            account,
+            cfg,
+            course_id=course_id,
+            solve=bool(body.solve),
+            engine=(body.engine or "auto").strip() or "auto",
+            job_ids=body.job_ids or None,
+        )
+    except LookupError as exc:
+        raise ApiError("not_found", str(exc)) from exc
+    except Exception as exc:
+        raise to_api_error(exc) from exc

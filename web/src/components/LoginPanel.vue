@@ -12,6 +12,7 @@
  * 密码**不进 URL、不进 localStorage、不进 console**。提交完就从这个组件里清掉。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 
 import type { TaskView } from '@/api/types'
 import { toast } from '@/composables/useToast'
@@ -25,13 +26,34 @@ import ProgressBar from './ProgressBar.vue'
 
 type Method = 'qr' | 'password' | 'cookie' | 'browser'
 
+const props = withDefaults(
+  defineProps<{
+    initialPlatform?: string
+    initialLabel?: string
+    /** 在弹窗内重登时停留在当前页，交由父级关闭弹窗即可，不强跳总览。 */
+    stayOnDone?: boolean
+  }>(),
+  { initialPlatform: 'chaoxing', initialLabel: '', stayOnDone: false },
+)
+
+const emit = defineEmits<{ done: [] }>()
+
 const catalog = useCatalogStore()
 const accounts = useAccountsStore()
 const tasks = useTasksStore()
+const router = useRouter()
 
 const method = ref<Method>('qr')
-const platform = ref('chaoxing')
-const label = ref('')
+const platform = ref(props.initialPlatform || 'chaoxing')
+const label = ref(props.initialLabel || '')
+
+watch(
+  () => [props.initialPlatform, props.initialLabel] as const,
+  ([nextPlat, nextLabel]) => {
+    if (nextPlat) platform.value = nextPlat
+    if (nextLabel !== undefined) label.value = nextLabel
+  },
+)
 
 const username = ref('')
 const password = ref('')
@@ -41,6 +63,14 @@ const verifyCookie = ref(true)
 const browser = ref('edge')
 const profile = ref('')
 const liveMode = ref(false)
+const submittedLoginTaskId = ref('')
+
+watch(liveMode, (on) => {
+  // 独立窗口基于 Chromium DevTools 协议，不支持 Firefox；勾选时自动切回 Edge
+  if (on && browser.value === 'firefox') {
+    browser.value = 'edge'
+  }
+})
 
 const now = ref(Date.now())
 let ticker: number | undefined
@@ -53,6 +83,16 @@ const METHODS: { id: Method; title: string; hint: string }[] = [
 ]
 
 const loginablePlatforms = computed(() => catalog.loginable())
+
+watch(
+  loginablePlatforms,
+  (list) => {
+    if (list.length && !list.some((p) => p.id === platform.value)) {
+      platform.value = list[0].id
+    }
+  },
+  { immediate: true },
+)
 
 /** 中国大学 MOOC 的登录协议和超星完全不同，文案和可用方式都得区分。 */
 const isMooc = computed(() => platform.value === 'icourse163')
@@ -155,6 +195,19 @@ watch(qrDataUrl, (value) => {
   }
 })
 
+watch(
+  () => lastTask.value?.state,
+  (state) => {
+    const task = lastTask.value
+    if (task && task.id === submittedLoginTaskId.value && state === 'done') {
+      submittedLoginTaskId.value = ''
+      emit('done')
+      // 登录成功后后端已自动触发同步（见 tasks.ts refreshAfter），独立页登录时切回总览看板
+      if (!props.stayOnDone) void router.push('/')
+    }
+  },
+)
+
 onBeforeUnmount(() => {
   if (ticker !== undefined) window.clearInterval(ticker)
 })
@@ -194,6 +247,7 @@ async function submit(): Promise<void> {
   }
 
   const task = await tasks.start(kind, options)
+  submittedLoginTaskId.value = task?.id ?? ''
   // 新的尝试一开始，上一次的红字就该退场 —— 否则用户点「生成二维码」后，
   // 屏幕上先出现的是上一轮失败的结论，看着像这一轮立刻就失败了。
   dismissedId.value = null
@@ -276,8 +330,15 @@ defineExpose({ submit })
       </p>
 
       <div class="row">
-        <button type="button" class="btn" @click="tasks.cancel(activeTask!.id)">取消</button>
-        <RouterLink class="btn btn--ghost" to="/accounts">看详细进度</RouterLink>
+        <button
+          type="button"
+          class="btn"
+          :disabled="activeTask!.cancel_requested"
+          @click="tasks.cancel(activeTask!.id)"
+        >
+          {{ activeTask!.cancel_requested ? '取消中…' : '取消' }}
+        </button>
+        <button type="button" class="btn btn--ghost" @click="tasks.openPanel()">看详细日志</button>
       </div>
     </div>
 
@@ -402,7 +463,7 @@ defineExpose({ submit })
               <option value="chrome">Chrome</option>
               <option value="brave">Brave</option>
               <option value="chromium">Chromium</option>
-              <option value="firefox">Firefox</option>
+              <option v-if="!liveMode" value="firefox">Firefox</option>
             </select>
           </div>
           <div v-if="!liveMode" class="field">
@@ -676,7 +737,7 @@ defineExpose({ submit })
 .form__error {
   display: flex;
   align-items: flex-start;
-  gap: var(--sp-2);
+  gap: var(--s-2);
   color: var(--danger);
   font-size: var(--fs-sm);
 }
@@ -684,7 +745,7 @@ defineExpose({ submit })
 .form__error-close {
   flex: none;
   margin-left: auto;
-  padding: 0 var(--sp-1);
+  padding: 0 var(--s-1);
   border: 0;
   background: none;
   color: inherit;

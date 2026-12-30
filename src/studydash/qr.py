@@ -23,13 +23,13 @@ import sys
 import zlib
 
 __all__ = [
+    "MODULE_SIZES",
     "QrError",
     "decode_png",
     "matrix_from_png",
     "render_matrix",
     "render_png",
     "terminal_supports_color",
-    "MODULE_SIZES",
 ]
 
 # 合法二维码版本对应的边长（版本 1..40 → 21..177，步长 4）

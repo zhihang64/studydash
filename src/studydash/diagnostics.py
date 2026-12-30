@@ -11,7 +11,8 @@ CLI 的 ``studydash doctor`` 与 Web 的 ``GET /api/doctor`` 共用这一份，�
 from __future__ import annotations
 
 import sys
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .providers import discover, metas
 from .store import Config, Workspace
@@ -83,23 +84,28 @@ def checks(
         bool(loaded),
         f"已装载 {len(loaded)} 个：" + ", ".join(m.id for m in loaded),
     )
-    unverified = [m.name for m in loaded if m.status == "unverified"]
+
+    cfg = config
+    if ws.config_path.exists() and cfg is None:
+        try:
+            cfg = Config.load(ws.config_path)
+        except Exception:                          # 配置坏了不该让 doctor 崩
+            cfg = None
+
+    enabled_platforms = {a.platform for a in (cfg.enabled_accounts() if cfg is not None else [])}
+    unverified = [
+        m.name for m in loaded if m.status == "unverified" and m.id in enabled_platforms
+    ]
     if unverified:
         add(
             "未验证适配器",
             True,
-            "、".join(unverified) + " 尚未用真实账号验证过",
+            "已启用的 " + "、".join(unverified) + " 尚未用真实账号验证过",
             "取不到数据属正常，跑 `studydash probe <平台>` 留档后提 issue",
             level="warn",
         )
 
     if ws.config_path.exists():
-        cfg = config
-        if cfg is None:
-            try:
-                cfg = Config.load(ws.config_path)
-            except Exception:                          # 配置坏了不该让 doctor 崩
-                cfg = None
         accounts = cfg.enabled_accounts() if cfg is not None else []
         with_cookie = [a for a in accounts if a.cookie]
         add(

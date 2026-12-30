@@ -7,13 +7,13 @@
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from ..db import LocalStore
 from ..store import Config, Workspace
 from .errors import ApiError
 from .security import new_token
@@ -36,6 +36,7 @@ class AppState:
     workspace: Workspace
     token: str = field(default_factory=new_token)
     started_at: float = field(default_factory=time.monotonic)
+    db: LocalStore | None = None
     tasks: TaskManager = field(default_factory=TaskManager)
     static_dir: Path | None = None
     requests: int = 0
@@ -48,10 +49,14 @@ class AppState:
         *,
         token: str = "",
         static_dir: str | Path | None = None,
-    ) -> "AppState":
+    ) -> AppState:
+        ws = Workspace.resolve(home)
+        db = LocalStore(ws.db_path)
         return cls(
-            workspace=Workspace.resolve(home),
+            workspace=ws,
             token=token or new_token(),
+            db=db,
+            tasks=TaskManager(store=db),
             static_dir=Path(static_dir) if static_dir else None,
         )
 

@@ -44,8 +44,10 @@ EP_STUDENT_STUDY = "https://mooc1.chaoxing.com/mooc-ans/mycourse/studentstudyAja
 #: 心跳
 EP_MONITOR = "https://detect.chaoxing.com/api/monitor"
 
-#: 从 studentstudyAjax 的 HTML 里抠出计次地址
-RE_SETLOG = re.compile(r"""<script[^>]+src=["'](https://fystat-ans\.chaoxing\.com/log/setlog[^"']*)["']""")
+#: 从 studentstudyAjax 的 HTML 里抠出计次地址（兼容 https:// 与 // 协议相对写法）
+RE_SETLOG = re.compile(
+    r"""<script[^>]+src=["']((?:https?:)?//fystat-ans\.chaoxing\.com/log/setlog[^"']*)["']"""
+)
 
 #: 上游实测的等待：计次后 30 秒再补一次心跳
 HEARTBEAT_WAIT = 30.0
@@ -81,7 +83,10 @@ def parse_setlog_url(html: str) -> str:
     if not html:
         return ""
     match = RE_SETLOG.search(html)
-    return match.group(1) if match else ""
+    if not match:
+        return ""
+    url = match.group(1)
+    return ("https:" + url) if url.startswith("//") else url
 
 
 class LearningCounter:

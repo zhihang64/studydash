@@ -304,7 +304,7 @@ class ManualProvider(Provider):
 
 def _int(value: Any) -> int:
     try:
-        return int(round(float(value)))
+        return round(float(value))
     except (TypeError, ValueError):
         return 0
 

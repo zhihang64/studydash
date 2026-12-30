@@ -31,11 +31,11 @@ function readDismissed(): boolean {
 
 const dismissed = ref(readDismissed())
 
-const hasAccount = computed(() => accounts.items.length > 0)
+const hasAccount = computed(() => accounts.enabled.length > 0)
 
-const hasCourses = computed(() => dash.hasData)
+const hasCourses = computed(() => dash.hasData && !dash.isDemo)
 
-const hasTodo = computed(() => dash.timeline.length > 0)
+const hasTodo = computed(() => hasCourses.value && (dash.timeline.length > 0 || dash.courses.length > 0))
 
 const fetching = computed(() => tasks.active.some((t) => t.kind === 'fetch'))
 
@@ -98,6 +98,10 @@ async function act(index: number): Promise<void> {
     return
   }
   if (step.key === 'fetch') {
+    if (!hasAccount.value) {
+      await router.push('/accounts')
+      return
+    }
     if (fetching.value) return
     await tasks.start('fetch', {})
     return
@@ -138,7 +142,7 @@ async function act(index: number): Promise<void> {
           type="button"
           class="btn btn--sm"
           :class="i === current ? 'btn--primary' : ''"
-          :disabled="step.key === 'fetch' && fetching"
+          :disabled="step.key === 'fetch' && (fetching || !hasAccount)"
           @click="act(i)"
         >
           {{ step.action }}

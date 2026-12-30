@@ -13,7 +13,6 @@ import pytest
 
 from studydash import cli
 
-
 # --------------------------------------------------------------------------- #
 # 工具
 # --------------------------------------------------------------------------- #
@@ -146,6 +145,69 @@ def test_config_show_never_leaks_a_cookie(home, capsys):
     assert "chaoxing" in out
 
 
+def test_config_show_never_leaks_llm_api_key(home, capsys):
+    from pathlib import Path
+
+    assert run("--home", home, "init") == 0
+    capsys.readouterr()
+    cfg_path = Path(home) / "config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    data["llm"] = {"base_url": "https://api.deepseek.com/v1", "api_key": "sk-NEVER-LEAK-THIS"}
+    cfg_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    assert run("--home", home, "config", "--show") == 0
+    out = capsys.readouterr().out
+    assert "sk-NEVER-LEAK-THIS" not in out
+
+
+def test_config_validate_allows_multi_accounts_with_distinct_labels(home, capsys):
+    from pathlib import Path
+
+    Path(home).mkdir(parents=True, exist_ok=True)
+    cfg_path = Path(home) / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"platform": "chaoxing", "label": "大号", "enabled": True, "cookie": "_uid=1; _d=a"},
+                    {"platform": "chaoxing", "label": "小号", "enabled": True, "cookie": "_uid=2; _d=b"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert run("--home", home, "config", "--validate") == 0
+    capsys.readouterr()
+
+    # 同平台且同 label 才算重复冲突
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"platform": "chaoxing", "label": "大号", "enabled": True, "cookie": "_uid=1; _d=a"},
+                    {"platform": "chaoxing", "label": "大号", "enabled": True, "cookie": "_uid=2; _d=b"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert run("--home", home, "config", "--validate") == 1
+
+
+def test_repo_has_valid_config_schema_and_no_unrelated_handoff():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    schema_path = repo_root / "config.schema.json"
+    assert schema_path.is_file(), "缺少 config.schema.json（$schema 悬空）"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    props = schema.get("properties") or {}
+    assert {"accounts", "http", "tiku", "llm", "ui", "keep_raw"} <= set(props)
+    assert not (repo_root / "docs" / "handoff-asc-fast-hunt.md").exists()
+
+
 def test_init_creates_config_and_dirs(home, capsys):
     assert run("--home", home, "init") == 0
     capsys.readouterr()
@@ -213,6 +275,36 @@ def test_doctor_fails_when_the_readonly_contract_is_broken(home, monkeypatch, ca
 def test_doctor_json_is_parseable_alongside_text_mode(home, capsys):
     run("--home", home, "doctor", "--json")
     assert json.loads(capsys.readouterr().out)
+
+
+def test_doctor_only_warns_about_unverified_adapters_when_actually_enabled(home, capsys):
+    """用户只配了超星/MOOC/头歌时，doctor 不该因为内置了未启用的智慧树就永远挂一条黄牌警告。"""
+    from pathlib import Path
+
+    Path(home).mkdir(parents=True, exist_ok=True)
+    cfg_path = Path(home) / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {"accounts": [{"platform": "chaoxing", "label": "默认", "enabled": True, "cookie": "_uid=1; _d=2"}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert run("--home", home, "doctor", "--json") == 0
+    checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)}
+    assert "未验证适配器" not in checks
+
+    # 真的启用了智慧树时，仍然必须给出 warn 提醒
+    cfg_path.write_text(
+        json.dumps(
+            {"accounts": [{"platform": "zhihuishu", "label": "默认", "enabled": True, "cookie": "x=1"}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert run("--home", home, "doctor", "--json") == 0
+    checks2 = {c["name"]: c for c in json.loads(capsys.readouterr().out)}
+    assert checks2["未验证适配器"]["level"] == "warn"
 
 
 # --------------------------------------------------------------------------- #

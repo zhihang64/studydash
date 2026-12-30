@@ -252,6 +252,52 @@ def test_launch_rejects_unknown_browser(monkeypatch):
         cdp.browser_exe("netscape")
 
 
+def test_browser_exe_explains_firefox_live_mode_limitation():
+    """Firefox 没有 Chromium DevTools 调试端口协议，提示必须直接指出改选 Edge/Chrome 或读配置档。"""
+    with pytest.raises(cdp.CdpError) as exc:
+        cdp.browser_exe("firefox")
+    assert "Firefox" in str(exc.value)
+    assert "Edge" in str(exc.value) or "Chrome" in str(exc.value)
+
+
+def test_launch_falls_back_to_fresh_temp_profile_when_default_profile_is_locked(tmp_path, monkeypatch):
+    """默认 ~/.studydash/browser 被残留进程占住导致新进程秒退（返回码 0）时，第 2 次重试应自动切换临时目录启动成功。"""
+    fake_exe = tmp_path / "msedge.exe"
+    fake_exe.write_bytes(b"MZ")
+    monkeypatch.setattr(cdp.os, "name", "nt")
+    monkeypatch.setattr(cdp, "browser_exe", lambda _b="edge": fake_exe)
+    monkeypatch.setattr(cdp, "free_port", lambda: 25111)
+
+    used_dirs: list[str] = []
+
+    class FakeProc:
+        def __init__(self, args, **_kw):
+            for a in args:
+                if a.startswith("--user-data-dir="):
+                    used_dirs.append(a.split("=", 1)[1])
+            self._call_no = len(used_dirs)
+
+        def poll(self):
+            return 0 if self._call_no == 1 else None
+
+        def terminate(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            return None
+
+    monkeypatch.setattr(cdp.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cdp, "wait_for_port", lambda port, timeout=1.0: len(used_dirs) >= 2)
+
+    launched = cdp.launch("https://i.chaoxing.com/base", wait=0.1, attempts=2)
+    assert len(used_dirs) == 2
+    assert used_dirs[0] != used_dirs[1], "锁冲突秒退后第二次重试必须换用全新临时配置档目录"
+    assert str(launched.profile_root) == used_dirs[1]
+
+
 def test_launch_reports_non_windows(monkeypatch):
     monkeypatch.setattr(cdp.os, "name", "posix")
     with pytest.raises(cdp.CdpError, match="Windows"):

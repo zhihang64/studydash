@@ -28,7 +28,6 @@ from typing import Any
 
 from ..htmlx import parse as _parse_html
 from ..http import HttpError
-from ..log import Log
 from ..model import Assignment, Course, Progress, now, parse_dt
 from .base import AuthError, Provider, ProviderError, ProviderMeta, register
 
@@ -388,7 +387,12 @@ class ChaoxingProvider(Provider):
     # 主流程
     # ------------------------------------------------------------------ #
 
-    def fetch(self) -> list[Course]:
+    def fetch_course_list(self) -> list[Course]:
+        """只拉取并解析课程列表（1 次 GET），不抓每门课进度和全量作业详情。
+
+        供单门课写回 / 测验答题 / 刷次数快速定位 ``course_id`` 与 ``class_id``/``cpi``，
+        避免点一门课的按钮却把全账号 20 多门课的页面和作业重抓一遍。
+        """
         self.require_cookie()
 
         raw = self.http.get_text(
@@ -403,9 +407,7 @@ class ChaoxingProvider(Provider):
             )
 
         # 登录态就判这份响应本身：未登录时这个端点会把登录页当 200 直接回给，
-        # 已登录才有 <ul id="courseList">。别单独再打一个「自检地址」——多一次
-        # 请求是小事，关键是自检地址对**有效会话**也可能返回登录页
-        # （i.chaoxing.com/base/settings 实测如此），会把真账号一律判成过期。
+        # 已登录才有 <ul id="courseList">。
         if self.looks_logged_out(raw):
             raise AuthError(
                 "Cookie 已过期或未登录",
@@ -422,9 +424,13 @@ class ChaoxingProvider(Provider):
                 hint=(
                     f"{self._diagnose_list_page(raw)}\n"
                     "    → 跑 `studydash probe chaoxing` 把原始响应留档下来（data/raw/），"
-                    f"解析逻辑在 providers/chaoxing.py。"
+                    "解析逻辑在 providers/chaoxing.py。"
                 ),
             )
+        return courses
+
+    def fetch(self) -> list[Course]:
+        courses = self.fetch_course_list()
 
         if self.account.options.get("progress", True):
             self._fill_progress(courses)
@@ -527,9 +533,9 @@ class ChaoxingProvider(Provider):
         for item in items:
             lowered = {str(k).lower(): v for k, v in item.items()}
 
-            def pick(*names: str, default: str = "") -> Any:
+            def pick(*names: str, default: Any = "", _row: dict[str, Any] = lowered) -> Any:
                 for name in names:
-                    value = lowered.get(name.lower())
+                    value = _row.get(name.lower())
                     if value not in (None, ""):
                         return value
                 return default
@@ -652,6 +658,7 @@ class ChaoxingProvider(Provider):
 
             percent_match = RE_PERCENT.search(block)
             percent = self._to_percent(percent_match.group(1)) if percent_match else 0.0
+            ended = ("课程已结束" in block) or ("已结课" in block)
 
             courses.append(
                 Course(
@@ -670,6 +677,7 @@ class ChaoxingProvider(Provider):
                         "class_id": class_id,
                         "cpi": cpi.group(1) if cpi else "",
                         "platform_name": self.meta.name,
+                        **({"ended": True} if ended else {}),
                     },
                 )
             )
@@ -986,9 +994,12 @@ class ChaoxingProvider(Provider):
                     answer_url = item["url"]
                 if due is not None:
                     # 详情页的截止时间没写年份（``11-30 10:04``）。用列表里的
-                    # 「剩余 X 小时」当锚点挑年份，跨年（12 月看到 1 月）也不会
-                    # 把明年的 DDL 算成今年已逾期。
-                    due = _align_deadline_year(due, item["remaining_hours"])
+                    # 「剩余 X 小时」或「已过期」状态对齐年份，避免跨年算反。
+                    due = _align_deadline_year(
+                        due,
+                        item["remaining_hours"],
+                        expired=(item["status"] == "已过期"),
+                    )
                 elif item["remaining_hours"] is not None:
                     due = now() + timedelta(hours=item["remaining_hours"])
             else:
@@ -1200,23 +1211,26 @@ class ChaoxingProvider(Provider):
             if cards:
                 course.assignments.extend(cards)
 
-    def _chapters_of(self, course: Course) -> list[tuple[str, str]]:
+    def _chapters_of(self, course: Course, *, only_pending: bool = False) -> list[tuple[str, str]]:
         """章节列表走课程页解析。
 
-        旧实现按 ``knowledgeid=`` 扫链接，但 2026-10 的课程页里根本没这个参数
-        （节点是 ``<div class="chapter_item" id="cur<kid>">``），所以一直是 0 条。
+        自动排除未解锁（无 ``knowledgeid``）的空节点；``only_pending=True`` 且页面
+        确实给出了任务点计数时，直接跳过 ``pending == 0`` 的已完成章节，省去大量无用翻页。
         """
         info = self._course_page_info(course)
         if info is None:
             return []
+        has_counts = bool(info.get("total") or info.get("pending"))
         out: list[tuple[str, str]] = []
         seen: set[str] = set()
-        for node in info["nodes"]:
-            kid = node["id"]
-            if kid in seen:
+        for node in info.get("nodes") or []:
+            kid = str(node.get("id") or "").strip()
+            if not kid or not node.get("available", True) or kid in seen:
+                continue
+            if only_pending and has_counts and int(node.get("pending") or 0) <= 0:
                 continue
             seen.add(kid)
-            out.append((kid, node["name"]))
+            out.append((kid, str(node.get("name") or "")))
         return out
 
     def _attach_cards(self, course: Course, knowledge_id: str, chapter_name: str) -> None:
@@ -1246,20 +1260,14 @@ class ChaoxingProvider(Provider):
 
         cards: list[Assignment] = []
         for node in _walk_cards(data):
-            kind = _kind_of(node.get("property", {}).get("module"), node.get("type"))
+            prop = node.get("property") if isinstance(node.get("property"), dict) else {}
+            kind = _kind_of(prop.get("module"), node.get("type"))
             job_id = str(node.get("jobid") or node.get("jobId") or "").strip()
             if not job_id:
                 continue
-            name = str(
-                node.get("property", {}).get("name")
-                or node.get("name")
-                or chapter_name
-            ).strip()
-            due = parse_dt(
-                node.get("property", {}).get("endTime")
-                or node.get("endTime")
-                or node.get("dueDate")
-            )
+            passed = bool(node.get("isPassed")) or ("job" in node and not node.get("job"))
+            name = str(prop.get("name") or node.get("name") or chapter_name).strip()
+            due = parse_dt(prop.get("endTime") or node.get("endTime") or node.get("dueDate"))
             cards.append(
                 Assignment(
                     id=job_id,
@@ -1268,7 +1276,7 @@ class ChaoxingProvider(Provider):
                     course_id=course.id,
                     course=course.name,
                     kind=kind,
-                    status="unknown",
+                    status="submitted" if passed else "pending",
                     due=due,
                     detail=chapter_name,
                     platform_name=self.meta.name,
@@ -1304,42 +1312,88 @@ def _remaining_hours(text: str) -> float | None:
 
 
 def _align_deadline_year(
-    due: datetime | None, remaining_hours: float | None
+    due: datetime | None,
+    remaining_hours: float | None,
+    *,
+    expired: bool = False,
 ) -> datetime | None:
     """给「月-日 时:分」形式的截止时间补年份。
 
-    ``parse_dt`` 按当年补年份。跨年时这会错：12 月看到「01-05 23:59」会被补成
-    今年 1 月（已经过去近一年），实际是明年 1 月。列表里的「剩余 X 小时」就是
-    一个靠谱的锚点——在 ``due.year-1/0/+1`` 里挑离 ``now + 剩余`` 最近的那个。
+    * 若列表已标明 ``expired=True``（「已过期」，无剩余时间），而按当年补出的时间却落在
+      未来（典型：1 月初看去年 12 月逾期的作业），回拨 1 年。
+    * 若列表给出正的 ``remaining_hours``（尚未截止），候选年份不得早于当前时刻超过 24 小时，
+      再在合法候选里挑离 ``now + 剩余`` 最近的那一年。
     """
-    if due is None or remaining_hours is None:
+    if due is None:
+        return None
+    ref = now()
+    if expired and remaining_hours is None:
+        if due > ref + timedelta(hours=1):
+            with_prev = due.year - 1
+            try:
+                return due.replace(year=with_prev)
+            except ValueError:
+                return due
         return due
-    target = now() + timedelta(hours=remaining_hours)
-    best = due
+    if remaining_hours is None:
+        return due
+    target = ref + timedelta(hours=remaining_hours)
+    candidates: list[datetime] = []
     for delta in (-1, 0, 1):
         try:
-            candidate = due.replace(year=due.year + delta)
+            candidates.append(due.replace(year=due.year + delta))
         except ValueError:                      # 2 月 29 日落到平年
             continue
-        if abs((candidate - target).total_seconds()) < abs(
-            (best - target).total_seconds()
-        ):
-            best = candidate
-    return best
+    if not candidates:
+        return due
+    if remaining_hours > 0:
+        future_valid = [c for c in candidates if c >= ref - timedelta(hours=24)]
+        if future_valid:
+            candidates = future_valid
+    return min(candidates, key=lambda c: abs((c - target).total_seconds()))
 
 
 def _walk_cards(data: Any):
-    """从 knowledge/cards 的 mArg JSON 里挖出所有带 jobid 的任务对象。"""
+    """从 knowledge/cards 的 mArg JSON 里按原顺序取出所有任务点对象（去重且不钻进 property 副本）。
+
+    真实 mArg 顶层有 ``attachments`` 列表（携带 ``isPassed`` / ``jtoken`` / ``enc`` / ``job``），
+    而每个 attachment 的 ``property`` 子字典和 ``cards[].data[]`` 里又各有一份只含 ``jobid`` 的
+    残缺副本。优先直接读顶层 ``attachments``；没有 ``attachments`` 时做前序遍历，且一旦命中
+    任务点自身就不再递归它的 ``property``，避免同一任务点翻倍重复或吐出缺 ``jtoken`` 的残缺节点。
+    """
+    if isinstance(data, dict) and isinstance(data.get("attachments"), list):
+        seen_keys: set[tuple[str, str]] = set()
+        for item in data["attachments"]:
+            if not isinstance(item, dict):
+                continue
+            jid = str(item.get("jobid") or item.get("jobId") or "").strip()
+            if not jid:
+                continue
+            key = (jid, str(item.get("objectId") or ""))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            yield item
+        return
+
     stack: list[Any] = [data]
-    seen: set[int] = set()
+    seen_ids: set[int] = set()
+    seen_jobs: set[tuple[str, str]] = set()
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            if id(node) in seen:
+            if id(node) in seen_ids:
                 continue
-            seen.add(id(node))
-            if node.get("jobid") or node.get("jobId"):
-                yield node
-            stack.extend(node.values())
+            seen_ids.add(id(node))
+            jid = str(node.get("jobid") or node.get("jobId") or "").strip()
+            if jid:
+                key = (jid, str(node.get("objectId") or ""))
+                if key not in seen_jobs:
+                    seen_jobs.add(key)
+                    yield node
+                # 不再递归进当前任务点的 property 等子对象，防止内层同名 jobid 再吐一次
+                continue
+            children = list(node.values())
+            stack.extend(reversed(children))
         elif isinstance(node, list):
-            stack.extend(node)
+            stack.extend(reversed(node))

@@ -134,7 +134,7 @@ class EducoderProvider(Provider):
     def _get_json(
         self, url: str, params: dict[str, Any] | None = None, *, note: str = ""
     ) -> dict[str, Any]:
-        payload = self.http.get_json(
+        payload = self._client().get_json(
             url, params, headers=self._sign_headers(), note=note, default=None
         )
         if not isinstance(payload, dict):
@@ -185,26 +185,52 @@ class EducoderProvider(Provider):
             )
         who = str(info.get("username") or info.get("login") or "")
 
-        listing = self._get_json(COURSES_RPC, note="我的课程")
-        self._check(listing, "我的课程")
-        raw_courses = [c for c in listing.get("data") or [] if isinstance(c, dict)]
+        raw_courses = self._fetch_all_courses()
+        parsed_courses = [c for raw in raw_courses if (c := self._course(raw)) is not None]
 
-        courses: list[Course] = []
-        total_tasks = 0
-        for raw in raw_courses:
-            course = self._course(raw)
-            if course is None:
-                continue
+        def fetch_pair(course: Course) -> tuple[dict[str, Any], dict[str, Any]]:
             shixun = self._homeworks(course, TYPE_SHIXUN, "实训")
             subject = self._homeworks(course, TYPE_SUBJECT, "图文作业")
-            tasks = self._attach_tasks(course, shixun, subject)
-            total_tasks += tasks
+            return shixun, subject
+
+        pairs = self.map_concurrent(fetch_pair, parsed_courses) if parsed_courses else []
+        courses: list[Course] = []
+        total_tasks = 0
+        for course, pair in zip(parsed_courses, pairs, strict=False):
+            shixun, subject = pair if pair is not None else ({}, {})
+            total_tasks += self._attach_tasks(course, shixun, subject)
             courses.append(course)
 
         self.log.info(
             f"{self.meta.name}: {who} · {len(courses)} 门课 / {total_tasks} 条任务"
         )
         return courses
+
+    def _fetch_all_courses(self) -> list[dict[str, Any]]:
+        """分页拉全「我的课程」：不满一页时只发 1 次请求，满页自动翻下一页。"""
+        page_size = 100
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for page in range(1, 21):
+            listing = self._get_json(
+                COURSES_RPC,
+                {"per_page": page_size, "page": page},
+                note="我的课程" if page == 1 else f"我的课程#{page}",
+            )
+            self._check(listing, "我的课程")
+            batch = [c for c in listing.get("data") or [] if isinstance(c, dict)]
+            added = 0
+            for raw in batch:
+                cid = str(raw.get("id") or "")
+                if cid and cid in seen_ids:
+                    continue
+                if cid:
+                    seen_ids.add(cid)
+                out.append(raw)
+                added += 1
+            if len(batch) < page_size or added == 0:
+                break
+        return out
 
     def _homeworks(
         self, course: Course, kind: int, label: str
@@ -222,10 +248,15 @@ class EducoderProvider(Provider):
             return {}
 
     def _course(self, raw: dict[str, Any]) -> Course | None:
+        from ..model import now
+
         cid = raw.get("id")
         name = str(raw.get("name") or "").strip()
         if cid in (None, "") or not name:
             return None
+        end_str = str(raw.get("end_date") or "")
+        end_dt = parse_dt(end_str)
+        ended = bool(end_dt and end_dt.date() < now().date())
         return Course(
             id=str(cid),
             name=name,
@@ -234,8 +265,9 @@ class EducoderProvider(Provider):
             extra={
                 "platform_name": self.meta.name,
                 "term_id": "",          # 头歌的课程 id 本身就是一次开课，没有额外学期 id
-                "end_date": str(raw.get("end_date") or ""),
+                "end_date": end_str,
                 "created_at": str(raw.get("created_at") or ""),
+                "ended": ended,
             },
         )
 
@@ -346,7 +378,7 @@ class EducoderProvider(Provider):
                             {"per_page": PER_PAGE, "type": kind},
                         )
                     )
-        except Exception as exc:                            # noqa: BLE001 - probe 不该崩
+        except Exception as exc:
             self.log.warn(f"  取课程 id 失败: {exc}")
 
         for note, url, params in plan:
@@ -354,7 +386,7 @@ class EducoderProvider(Provider):
             try:
                 payload = self._get_json(url, params, note=note)
                 self._check(payload, note)
-            except Exception as exc:                        # noqa: BLE001
+            except Exception as exc:
                 self.log.warn(f"  {note} 失败: {exc}")
         return self.http.trace
 

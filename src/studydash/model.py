@@ -12,11 +12,11 @@
 
 from __future__ import annotations
 
-import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from datetime import datetime, timezone
+from typing import Any
 
 SCHEMA_VERSION = 2
 
@@ -273,15 +273,18 @@ class Course:
     def ratio(self) -> float:
         """课程总进度。
 
-        优先用 ``progress`` 里的加权平均；没有进度条时退回「作业完成率」。
-        两者都没有就返回 0.0。
+        优先用 ``progress`` 里的加权平均；没有进度条时退回「作业完成率」
+        （若课程还挂着已知数量的未完成任务点余量，则将其一并计入分母，避免变体 B
+        课程仅交过 1 份作业就被虚标成 100% 已全部完成）。两者都没有就返回 0.0。
         """
         parts = [p.ratio for p in self.progress if p.ratio is not None]
         if parts:
             return round(sum(parts) / len(parts), 4)
         if self.assignments:
             done = sum(1 for a in self.assignments if a.finished)
-            return round(done / len(self.assignments), 4)
+            raw_pending = self.extra.get("task_points_pending")
+            pending_pts = raw_pending if isinstance(raw_pending, int) and raw_pending > 0 else 0
+            return round(done / (len(self.assignments) + pending_pts), 4)
         return 0.0
 
     def to_dict(self, *, ref: datetime | None = None) -> dict[str, Any]:
@@ -383,12 +386,19 @@ def classify_all(
     """就地给所有课程的所有作业填上 ``state`` / ``platform_name``。"""
     ref = ref or now()
     for course in courses:
+        course_ended = bool(course.extra.get("ended"))
         for a in course.assignments:
             if not a.platform_name:
                 a.platform_name = course.platform_name
             if not a.course:
                 a.course = course.name
-            a.state = classify(a, alert_days=alert_days, ref=ref)
+            state = classify(a, alert_days=alert_days, ref=ref)
+            if course_ended and state == "overdue":
+                # 已经结课的历史课程里未做的旧测验无法再补交，降级为无催办状态避免淹没本学期真逾期
+                state = "none"
+                if "已结课" not in (a.detail or ""):
+                    a.detail = f"{a.detail} · 课程已结课" if a.detail else "课程已结课"
+            a.state = state
 
 
 def sort_assignments(items: list[Assignment]) -> list[Assignment]:

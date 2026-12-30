@@ -95,6 +95,12 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
+  async function retry(): Promise<void> {
+    offline.value = false
+    lastError.value = ''
+    await load()
+  }
+
   const boot = bootInfo()
   const bootVersion = boot?.version ?? ''
 
@@ -116,6 +122,7 @@ export const useSessionStore = defineStore('session', () => {
     absorb,
     describe,
     load,
+    retry,
     refreshHealth,
   }
 })

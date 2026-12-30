@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import time
+from collections.abc import Callable, Mapping
 from datetime import timedelta
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from .. import mooclogin
 from ..aggregate import aggregate, build_payload, sync_payload
@@ -23,11 +25,12 @@ from ..login import Session
 from ..model import iso, now
 from ..passlogin import login as password_login
 from ..providers import AccountConfig, build, discover, ids, metas
-from ..qrlogin import REFRESH_SECONDS, login as qr_login
+from ..qrlogin import REFRESH_SECONDS
+from ..qrlogin import login as qr_login
 from ..store import atomic_write_json
 from .errors import ApiError
 from .state import AppState
-from .tasks import Reporter, Task
+from .tasks import Reporter
 
 __all__ = [
     "KINDS",
@@ -310,10 +313,8 @@ def op_login_password(state: AppState, rep: Reporter, options: Mapping[str, Any]
     username = _as_text(options.get("username"))
     password = str(options.get("password") or "")
     # 读完立刻抹掉，不等任务结束
-    try:
+    with contextlib.suppress(AttributeError):           # pragma: no cover
         options.pop("password", None)                   # type: ignore[attr-defined]
-    except AttributeError:                              # pragma: no cover
-        pass
     if not username:
         raise ApiError("invalid_request", "没有填账号", detail={"field": "username"})
     if not password:
@@ -418,10 +419,11 @@ def op_fetch(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict
         only = [str(p).strip() for p in only if str(p).strip()]
     else:
         only = None
+    label = _as_text(options.get("label"))
 
     cfg = state.config()
     rep.progress(0.05, "开始抓取")
-    courses, accounts = aggregate(cfg, log=_task_log(rep), only=only)
+    courses, accounts = aggregate(cfg, log=_task_log(rep), only=only, label=label)
     rep.progress(0.85, "整理看板数据")
     payload = build_payload(courses, accounts, cfg, mode="live")
     state.workspace.save_progress(payload)
@@ -461,7 +463,8 @@ def op_probe(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict
         )
 
     cfg = state.config()
-    account = next((a for a in cfg.accounts if a.platform == platform), None)
+    label = _as_text(options.get("label"))
+    account = cfg.find_account(platform, label=label)
     if account is None:
         account = AccountConfig(platform=platform)
 
@@ -509,10 +512,27 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
         )
 
     apply = bool(options.get("apply"))
-    paced = bool(options.get("paced"))
-    ramp = bool(options.get("ramp"))
+    mode = _as_text(options.get("mode")).strip().lower()
+    browser_mode = False
+    if mode == "browser":
+        browser_mode, smart, paced, ramp = True, False, False, False
+    elif mode == "smart":
+        smart, paced, ramp = True, False, False
+    elif mode == "paced":
+        smart, paced, ramp = False, True, False
+    elif mode == "ramp":
+        smart, paced, ramp = False, False, True
+    elif mode == "once":
+        smart, paced, ramp = False, False, False
+    else:
+        browser_mode = bool(options.get("browser"))
+        smart = bool(options.get("smart"))
+        paced = bool(options.get("paced"))
+        ramp = bool(options.get("ramp"))
+    headless = bool(options.get("headless", True))
+    speed = max(1.0, min(2.0, _as_float(options.get("speed"), 1.0)))
     limit = int(_as_float(options.get("limit"), 0.0))
-    interval = _as_float(options.get("interval"), 59.8)
+    interval = _as_float(options.get("interval"), 61.0)
     needle = _as_text(options.get("course")).strip()
     course_id = _as_text(options.get("course_id")).strip()
     workers = int(_as_float(options.get("workers"), 1.0))
@@ -521,42 +541,37 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
     if workers > MAX_WRITEBACK_WORKERS:
         workers = MAX_WRITEBACK_WORKERS
     kinds = _as_kinds(options.get("kinds"))
+    auto_unlock = bool(options.get("auto_unlock"))
 
     cfg = state.config()
-    account = next((a for a in cfg.accounts if a.platform == platform), None)
-    if account is None:
-        raise ApiError(
-            "invalid_request",
-            f"配置里没有 {platform} 账号",
-            hint="先去「账号」页绑一个，再回来上报。",
-        )
-    if not account.cookie.strip():
-        raise ApiError(
-            "auth_error",
-            f"{platform} 账号的 Cookie 是空的",
-            hint="先去「账号」页扫码登录。",
-        )
+    label = _as_text(options.get("label"))
+    account = _chaoxing_account(cfg, platform, label=label)
 
     if not apply:
         rep.log("warn", "演练模式：不会向平台发出任何上报。勾上「真的上报」才会写。")
     if paced and not apply:
         rep.log("info", "演练模式下逐分钟上报只影响预估次数，不会真的等。")
 
-    rep.progress(0.05, f"读取 {platform} 课程与章节")
-    courses, _ = aggregate(cfg, log=_task_log(rep), only=[platform])
-    # 课程卡上的那个按钮传 course_id，精确锁死一门课；面板里的模糊搜索走 needle。
-    if course_id:
-        courses = [c for c in courses if str(c.id) == course_id]
-    elif needle:
-        courses = [c for c in courses if needle.lower() in (c.name or "").lower()]
+    rep.progress(0.05, f"读取 {platform} 课程目录")
+    courses = _chaoxing_courses(
+        account,
+        cfg.http,
+        log=_task_log(rep),
+        course_id=course_id,
+        needle=needle,
+    )
     if not courses:
         rep.log("warn", "没有可处理的课程（Cookie 过期或还没选课？）")
         return {"platform": platform, "applied": False, "targets": [], "counts": _empty_counts()}
 
     def _sleep(seconds: float) -> None:
-        # 逐分钟上报一跑就是几十分钟，中间必须能取消。
-        rep.check_cancelled()
-        time.sleep(seconds)
+        # 心跳挂机每步最多 60 秒，按 0.5 秒切片检查取消信号，网页点取消半秒内立刻停下。
+        remaining = max(0.0, float(seconds))
+        while remaining > 0:
+            rep.check_cancelled()
+            step = min(0.5, remaining)
+            time.sleep(step)
+            remaining -= step
 
     rep.progress(0.15, "逐个任务点上报")
     writer = ChaoxingVideoWriter(
@@ -567,6 +582,8 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
         sleep=_sleep,
         interval=interval,
         force=bool(options.get("force")),
+        speed=speed,
+        check_cancelled=rep.check_cancelled,
     )
     if not writer.user_id:
         rep.log("warn", "Cookie 里没有 _uid，签名拼不出来，上报会被平台拒绝")
@@ -588,8 +605,31 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
         rep.log("info", f"上报前的已完成任务点：{line}")
 
     # 先清点，才知道进度条的分母；plan() 只读，不会发出上报。
-    rep.progress(0.15, "清点任务点")
-    todo = writer.plan(courses, limit=limit, kinds=kinds)
+    rep.check_cancelled()
+    rep.progress(0.10, "清点任务点")
+    raw_job_ids = options.get("job_ids")
+    job_ids = [str(x).strip() for x in raw_job_ids if str(x).strip()] if isinstance(raw_job_ids, list) else None
+    raw_kids = options.get("knowledge_ids")
+    knowledge_ids = [str(x).strip() for x in raw_kids if str(x).strip()] if isinstance(raw_kids, list) else None
+    scan_workers = max(4, min(6, cfg.http.fetch_workers or 4))
+
+    def _on_scan(done_ch: int, total_ch: int, ch_name: str) -> None:
+        rep.check_cancelled()
+        frac = (done_ch / total_ch) if total_ch else 1.0
+        rep.progress(0.10 + 0.08 * frac, f"清点章节 {done_ch}/{total_ch}：{ch_name}")
+
+    try:
+        todo = writer.plan(
+            courses,
+            limit=limit,
+            kinds=kinds,
+            job_ids=job_ids,
+            knowledge_ids=knowledge_ids,
+            scan_workers=scan_workers,
+            on_scan_progress=_on_scan,
+        )
+    except TypeError:
+        todo = writer.plan(courses, limit=limit, kinds=kinds, job_ids=job_ids)
     total = len(todo)
     if total:
         rep.log("info", f"共 {total} 个任务点待上报")
@@ -614,19 +654,87 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
         span = (done / count) if count else 1.0
         rep.progress(0.15 + 0.75 * span, f"第 {done}/{count} 个：{target.label}")
 
-    if workers > 1:
-        rep.log("info", f"并发上报：{workers} 个线程同时推进")
-    try:
-        results = writer.run(
-            courses,
-            limit=limit,
-            paced=paced,
-            ramp=ramp,
-            on_step=_on_step,
-            work=todo,
-            workers=workers,
-            kinds=kinds,
+    if browser_mode:
+        from ..browser_play import MAX_BROWSER_TABS
+
+        rep.log(
+            "info",
+            f"真实浏览器播放模式：{'后台静默' if headless else '可见窗口'} · {speed:g}x · 最多 {min(MAX_BROWSER_TABS, workers)} 标签并发",
         )
+    elif workers > 1:
+        rep.log("info", f"并发上报：{workers} 个线程同时推进（速率 {speed:g}x）")
+    results: list[dict[str, Any]] = []
+    attempted_jobs: set[str] = {t.jobid for _, t in todo if t.jobid}
+    max_rounds = 5 if (auto_unlock and apply and not job_ids and limit <= 0) else 1
+    current_todo = todo
+    try:
+        for round_idx in range(1, max_rounds + 1):
+            if round_idx > 1:
+                rep.check_cancelled()
+                rep.log("step", f"闯关课自动重扫第 {round_idx} 轮（检查是否有新章节解锁）…")
+                fresh_plan = writer.plan(courses, limit=limit, kinds=kinds)
+                current_todo = [
+                    pair for pair in fresh_plan if pair[1].jobid not in attempted_jobs
+                ]
+                if not current_todo:
+                    rep.log("info", "没有新解锁的待上报任务点，结束。")
+                    break
+                rep.log("info", f"发现 {len(current_todo)} 个新解锁任务点，继续推进")
+                for _, t in current_todo:
+                    if t.jobid:
+                        attempted_jobs.add(t.jobid)
+            if browser_mode:
+                from ..browser_play import ChaoxingBrowserPlayer
+
+                media_todo = [pair for pair in current_todo if pair[1].kind in ("video", "audio")]
+                job_todo = [pair for pair in current_todo if pair[1].kind not in ("video", "audio")]
+                round_rows: list[dict[str, Any]] = []
+                if job_todo:
+                    round_rows.extend(
+                        writer.run(
+                            courses,
+                            limit=limit,
+                            paced=False,
+                            ramp=False,
+                            smart=False,
+                            speed=speed,
+                            on_step=_on_step,
+                            work=job_todo,
+                            workers=workers,
+                            kinds=kinds,
+                        )
+                    )
+                if media_todo:
+                    player = ChaoxingBrowserPlayer(
+                        account,
+                        cfg.http,
+                        log=_task_log(rep),
+                        apply=apply,
+                        speed=speed,
+                        headless=headless,
+                        force=bool(options.get("force")),
+                        check_cancelled=rep.check_cancelled,
+                        writer=writer,
+                    )
+                    round_rows.extend(
+                        player.run(media_todo, workers=min(MAX_BROWSER_TABS, workers), on_step=_on_step)
+                    )
+            else:
+                round_rows = writer.run(
+                    courses,
+                    limit=limit,
+                    paced=paced,
+                    ramp=ramp,
+                    smart=smart,
+                    speed=speed,
+                    on_step=_on_step,
+                    work=current_todo,
+                    workers=workers,
+                    kinds=kinds,
+                )
+            results.extend(round_rows)
+            if not any(r.get("ok") is True for r in round_rows):
+                break
     except WritebackError as exc:
         raise ApiError("provider_error", str(exc), hint=exc.hint) from exc
 
@@ -659,6 +767,8 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
     if apply and counts["done"] and mission_after:
         rep.progress(0.99, "同步看板数据")
         sync = _sync_dashboard(state, mission_after, platform=platform, rep=rep)
+    if apply and state.db is not None:
+        state.db.invalidate_cache(f"targets:{account.label or '默认'}:")
 
     verb = "已上报" if apply else "演练通过"
     if not results:
@@ -666,6 +776,12 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
         rep.log("info", "可能是：章节页没有任务点节点、任务点已全部完成、或 Cookie 已过期。")
     elif counts["failed"]:
         rep.log("warn", f"{verb} {counts['done']} 个，未通过 {counts['failed']} 个")
+        if any("人脸抓拍" in str(r.get("reason") or "") for r in results):
+            rep.log(
+                "warn",
+                "检测到该课程开启了人脸抓拍校验（startCapture/playingCapture）：未通过人脸识别时"
+                "平台只会记录播放进度而不会给 isPassed=true（文档/阅读/测验不受视频人脸抓拍影响）",
+            )
         if counts["stuck"]:
             rep.log(
                 "warn",
@@ -678,8 +794,18 @@ def op_writeback(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> 
     return {
         "platform": platform,
         "applied": apply,
+        "mode": mode
+        or (
+            "browser"
+            if browser_mode
+            else ("smart" if smart else ("paced" if paced else ("ramp" if ramp else "once")))
+        ),
+        "browser": browser_mode,
+        "headless": headless,
         "paced": paced,
         "ramp": ramp,
+        "smart": smart,
+        "speed": speed,
         "counts": counts,
         "mission": {"before": mission_before, "after": mission_after},
         "unsupported": unsupported,
@@ -726,7 +852,7 @@ def _sync_dashboard(
     return {"courses": touched, "avg_progress": avg}
 
 
-def _chaoxing_account(cfg: Any, platform: str) -> AccountConfig:
+def _chaoxing_account(cfg: Any, platform: str, *, label: str = "") -> AccountConfig:
     """取学习通账号；缺账号或 Cookie 空了就抛带指引的 ApiError。"""
     if platform != "chaoxing":
         raise ApiError(
@@ -734,17 +860,18 @@ def _chaoxing_account(cfg: Any, platform: str) -> AccountConfig:
             f"目前只支持 chaoxing，收到 {platform!r}",
             detail={"field": "platform", "available": ["chaoxing"]},
         )
-    account = next((a for a in cfg.accounts if a.platform == platform), None)
+    account = cfg.find_account(platform, label=label)
     if account is None:
+        target = f"{platform}（{label}）" if label else platform
         raise ApiError(
             "invalid_request",
-            f"配置里没有 {platform} 账号",
+            f"配置里没有 {target} 账号",
             hint="先去「账号」页绑一个，再回来。",
         )
     if not account.cookie.strip():
         raise ApiError(
             "auth_error",
-            f"{platform} 账号的 Cookie 是空的",
+            f"{account.display} 的 Cookie 是空的",
             hint="先去「账号」页扫码登录。",
         )
     return account
@@ -759,6 +886,26 @@ def _pick_courses(courses: list[Any], *, course_id: str, needle: str) -> list[An
     return courses
 
 
+def _chaoxing_courses(
+    account: AccountConfig,
+    settings: Any,
+    *,
+    log: Log,
+    course_id: str = "",
+    needle: str = "",
+) -> list[Any]:
+    """统一复用 services.chaoxing_actions.load_chaoxing_courses，避免与 CLI 双份维护。"""
+    from ..services.chaoxing_actions import load_chaoxing_courses
+
+    return load_chaoxing_courses(
+        account,
+        settings,
+        course_id=course_id,
+        course_filter=needle,
+        log=log,
+    )
+
+
 def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[str, Any]:
     """把章节测验做掉（题库查答案 → 覆盖率够就交卷）。
 
@@ -771,7 +918,8 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
     apply = bool(options.get("apply"))
     limit = int(_as_float(options.get("limit"), 0.0))
     cfg = state.config()
-    account = _chaoxing_account(cfg, platform)
+    label = _as_text(options.get("label"))
+    account = _chaoxing_account(cfg, platform, label=label)
 
     cover_rate = _as_float(options.get("cover_rate"), cfg.tiku.cover_rate)
     answerer, engine = choose_answerer(
@@ -791,10 +939,11 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
     if not apply:
         rep.log("warn", "演练模式：不会交卷。勾上「真的提交」才会作答并交卷。")
 
-    rep.progress(0.05, f"读取 {platform} 课程与章节")
-    courses, _ = aggregate(cfg, log=_task_log(rep), only=[platform])
-    courses = _pick_courses(
-        courses,
+    rep.progress(0.05, f"读取 {platform} 课程目录")
+    courses = _chaoxing_courses(
+        account,
+        cfg.http,
+        log=_task_log(rep),
         course_id=_as_text(options.get("course_id")).strip(),
         needle=_as_text(options.get("course")).strip(),
     )
@@ -809,10 +958,19 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
         apply=apply,
         tiku=answerer,
         cover_rate=cover_rate,
+        check_cancelled=rep.check_cancelled,
     )
 
+    rep.check_cancelled()
     rep.progress(0.2, "清点章节测验")
-    todo = runner.plan(courses, limit=limit)
+    raw_job_ids = options.get("job_ids")
+    job_ids = [str(x).strip() for x in raw_job_ids if str(x).strip()] if isinstance(raw_job_ids, list) else None
+    raw_kids = options.get("knowledge_ids")
+    knowledge_ids = [str(x).strip() for x in raw_kids if str(x).strip()] if isinstance(raw_kids, list) else None
+    try:
+        todo = runner.plan(courses, limit=limit, job_ids=job_ids, knowledge_ids=knowledge_ids)
+    except TypeError:
+        todo = runner.plan(courses, limit=limit, job_ids=job_ids)
     total = len(todo)
     if total:
         rep.log("info", f"共 {total} 个章节测验")
@@ -835,6 +993,21 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
         "requests": sum(int(r.get("requests") or 0) for r in results),
     }
     rep.progress(0.98, "汇总")
+    sync: dict[str, Any] | None = None
+    if apply and counts["done"]:
+        from ..writeback import ChaoxingVideoWriter
+
+        probe_writer = ChaoxingVideoWriter(account, cfg.http, log=_task_log(rep), apply=False)
+        mission_after: dict[str, dict[str, Any]] = {}
+        for one in courses[:5]:
+            got = probe_writer.mission_counts(one)
+            if got:
+                mission_after[str(one.id)] = {"name": one.name, "done": got[0], "total": got[1]}
+        if mission_after:
+            sync = _sync_dashboard(state, mission_after, platform=platform, rep=rep)
+    if apply and state.db is not None:
+        state.db.invalidate_cache(f"targets:{account.label or '默认'}:")
+
     if not results:
         rep.log("warn", "没有可做的章节测验")
     elif not apply:
@@ -854,6 +1027,7 @@ def op_quiz(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> dict[
         "engine": engine,
         "tiku": engine == "tiku",
         "counts": counts,
+        "sync": sync,
         "targets": results[-200:],
     }
 
@@ -871,14 +1045,16 @@ def op_learning(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> d
     limit = int(_as_float(options.get("limit"), 0.0))
     times = max(1, int(_as_float(options.get("times"), 1.0)))
     cfg = state.config()
-    account = _chaoxing_account(cfg, platform)
+    label = _as_text(options.get("label"))
+    account = _chaoxing_account(cfg, platform, label=label)
     if not apply:
         rep.log("warn", "演练模式：不会真的访问章节。勾上「真的去刷」才会请求平台。")
 
-    rep.progress(0.05, f"读取 {platform} 课程与章节")
-    courses, _ = aggregate(cfg, log=_task_log(rep), only=[platform])
-    courses = _pick_courses(
-        courses,
+    rep.progress(0.05, f"读取 {platform} 课程目录")
+    courses = _chaoxing_courses(
+        account,
+        cfg.http,
+        log=_task_log(rep),
         course_id=_as_text(options.get("course_id")).strip(),
         needle=_as_text(options.get("course")).strip(),
     )
@@ -886,7 +1062,22 @@ def op_learning(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> d
         rep.log("warn", "没有可处理的课程（Cookie 过期或还没选课？）")
         return {"platform": platform, "applied": apply, "counts": _empty_counts(), "targets": []}
 
-    counter = LearningCounter(account, cfg.http, log=_task_log(rep), apply=apply)
+    def _sleep(seconds: float) -> None:
+        # 30 秒心跳等待切片检查取消信号，网页端点「取消」半秒内即可退出。
+        remaining = max(0.0, float(seconds))
+        while remaining > 0:
+            rep.check_cancelled()
+            step = min(0.5, remaining)
+            time.sleep(step)
+            remaining -= step
+
+    counter = LearningCounter(
+        account,
+        cfg.http,
+        log=_task_log(rep),
+        apply=apply,
+        sleep=_sleep,
+    )
 
     rep.progress(0.2, "清点章节")
     todo = counter.plan(courses, limit=limit)

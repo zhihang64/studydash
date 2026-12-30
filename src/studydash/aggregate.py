@@ -13,8 +13,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 from . import __version__
 from .log import Log
@@ -55,6 +56,7 @@ def aggregate(
     *,
     log: Log | None = None,
     only: Iterable[str] | None = None,
+    label: str = "",
     providers: Mapping[str, Provider] | None = None,
 ) -> tuple[list[Course], list[Account]]:
     """跑完所有启用的账号，返回 ``(课程列表, 账号结果列表)``。
@@ -65,7 +67,7 @@ def aggregate(
     log = log or Log(quiet=True)
     discover()
 
-    accounts = config.enabled_accounts(only)
+    accounts = config.enabled_accounts(only, label=label)
     if not accounts:
         log.warn("配置里没有任何启用的账号。先跑 `studydash init` 生成配置。")
         return [], []
@@ -95,7 +97,7 @@ def aggregate(
             return _failed(account, meta_name, f"登录态失效：{exc}"), []
         except ProviderError as exc:
             return _failed(account, meta_name, str(exc)), []
-        except Exception as exc:                            # noqa: BLE001 - 适配器是第三方代码
+        except Exception as exc:
             log.error(f"{meta_name}: 未预期的错误 {type(exc).__name__}: {exc}")
             return (
                 _failed(account, meta_name, f"适配器异常 {type(exc).__name__}: {exc}"),
@@ -136,8 +138,27 @@ def aggregate(
         results.append(result)
         courses.extend(fetched)
 
+    courses = _merge_chaoxing_stat(courses)
     classify_all(courses, alert_days=config.alert_days())
     return courses, results
+
+
+def _merge_chaoxing_stat(courses: list[Course]) -> list[Course]:
+    """当同时启用 ``chaoxing`` 与 ``chaoxing_stat`` 时，把统计字段并回原课程，避免课程翻倍且不污染任务点进度。"""
+    main_by_id = {c.id: c for c in courses if c.platform == "chaoxing"}
+    if not main_by_id:
+        return courses
+    merged: list[Course] = []
+    stat_keys = ("stat2", "minutes_done", "minutes_total", "study_count", "task_count", "tasks")
+    for course in courses:
+        if course.platform == "chaoxing_stat" and course.id in main_by_id:
+            target = main_by_id[course.id]
+            for key in stat_keys:
+                if key in course.extra:
+                    target.extra[key] = course.extra[key]
+            continue
+        merged.append(course)
+    return merged
 
 
 def _failed(account: AccountConfig, label: str, message: str) -> Account:
@@ -214,6 +235,7 @@ def build_payload(
     # 「已逾期 0 · 三天内 0」，所有预警静默失效——而页面看起来完全正常。
     classify_all(courses, alert_days=config.alert_days(), ref=ref)
 
+    owner_key_by_obj = {id(a): course_key(c) for c in courses for a in c.assignments}
     timeline = sort_assignments([a for c in courses for a in c.assignments])
 
     warnings: list[str] = list(extra_warnings)
@@ -262,7 +284,10 @@ def build_payload(
         },
         "overview": overview,
         "platforms": _platform_cards(courses, accounts),
-        "timeline": [a.to_dict(ref=ref) for a in timeline],
+        "timeline": [
+            {**a.to_dict(ref=ref), "course_key": owner_key_by_obj.get(id(a), "")}
+            for a in timeline
+        ],
         "courses": [_course_card(c, ref) for c in _sort_courses(courses)],
         "accounts": [a.to_dict() for a in accounts],
     }
@@ -283,8 +308,12 @@ def _course_card(course: Course, ref: datetime) -> dict[str, Any]:
     data = course.to_dict(ref=ref)
     # ``key`` 是「隐藏课程」用的稳定标识。同一门课的 courseId 在每个学期都一样，
     # 只拿 platform+id 会把「高数（上学期）」和「高数（这学期）」一起藏掉。
-    data["key"] = course_key(course)
+    ckey = course_key(course)
+    data["key"] = ckey
     data["term_id"] = str(course.extra.get("term_id") or "")
+    for item in data.get("assignments") or []:
+        if isinstance(item, dict):
+            item["course_key"] = ckey
     # ``Course.ratio`` 在「没有任何进度和作业」时退化成 0.0，但那门课并不是「进度 0%」，
     # 而是「适配器没取到数据」。两者在界面上必须能分开，否则用户会以为自己一节课没上。
     # overview.avg_progress 早就把这类课排除在外了（见上面的 ratios），这里补上卡片侧。
@@ -422,21 +451,30 @@ def filter_payload(payload: Mapping[str, Any], hidden: Iterable[str]) -> dict[st
     visible = [c for c in courses if course_key(c) not in keys]
     hidden_cards = [c for c in courses if course_key(c) in keys]
 
-    # 作业按 uid 摘：课程卡里就带着自己的作业，不用再猜 assignment 属于哪个学期。
+    # 优先按显式 course_key 过滤（同课不同学期的 course_key 不同，绝不会误伤另一学期）；
+    # 兼容没有 course_key 的旧版 progress.json 时，按 uid 或无 term_id 的 (platform, course_id) 兜底。
     hidden_uids = {
         str(a.get("uid"))
         for card in hidden_cards
         for a in card.get("assignments") or []
         if isinstance(a, Mapping) and a.get("uid")
     }
-    hidden_pairs = {
-        (str(c.get("platform") or ""), str(c.get("id") or "")) for c in hidden_cards
+    legacy_pairs = {
+        (str(c.get("platform") or ""), str(c.get("id") or ""))
+        for c in hidden_cards
+        if not str(c.get("term_id") or "")
     }
     visible_timeline = [
         a
         for a in timeline
-        if str(a.get("uid")) not in hidden_uids
-        and (str(a.get("platform") or ""), str(a.get("course_id") or "")) not in hidden_pairs
+        if (
+            str(a.get("course_key")) not in keys
+            if a.get("course_key")
+            else (
+                str(a.get("uid")) not in hidden_uids
+                and (str(a.get("platform") or ""), str(a.get("course_id") or "")) not in legacy_pairs
+            )
+        )
     ]
 
     out = dict(payload)
@@ -583,7 +621,6 @@ def summary_lines(payload: dict[str, Any]) -> list[str]:
     """CLI 跑完在终端打一段摘要，不用打开浏览器也能知道情况。"""
     meta = payload.get("meta", {})
     overview = payload.get("overview", {})
-    ref = now()
     lines: list[str] = []
 
     lines.append(

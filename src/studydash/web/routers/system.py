@@ -13,12 +13,21 @@ from ... import __version__, diagnostics, login
 from ...llm import LLMError, LLMSettings
 from ...model import SCHEMA_VERSION
 from ...providers import HttpSettings, discover, metas
-from ...tiku import TikuSettings
+from ...tiku import MASK_PREFIX, TikuSettings
 from .. import operations
 from ..state import AppState
 from .deps import get_state, settings_view
 
 router = APIRouter(prefix="/api", tags=["system"])
+
+
+def _is_masked_secret(key: str, value: Any) -> bool:
+    """回读设置时密钥会被打码成「已配置（尾号 xxxx）」。前端若把打码值原样回传，必须视为不改。"""
+    return (
+        key in ("token", "api_key")
+        and isinstance(value, str)
+        and value.strip().startswith(MASK_PREFIX)
+    )
 
 
 @router.get("/health", summary="存活检查")
@@ -89,11 +98,23 @@ def patch_settings(patch: SettingsPatch, state: AppState = Depends(get_state)) -
         config.http = HttpSettings.from_dict(merged)
     if patch.tiku:
         merged_tiku = config.tiku.to_dict()
-        merged_tiku.update({k: v for k, v in patch.tiku.items() if v is not None})
+        merged_tiku.update(
+            {
+                k: v
+                for k, v in patch.tiku.items()
+                if v is not None and not _is_masked_secret(k, v)
+            }
+        )
         config.tiku = TikuSettings.from_dict(merged_tiku)
     if patch.llm:
         merged_llm = config.llm.to_dict()
-        merged_llm.update({k: v for k, v in patch.llm.items() if v is not None})
+        merged_llm.update(
+            {
+                k: v
+                for k, v in patch.llm.items()
+                if v is not None and not _is_masked_secret(k, v)
+            }
+        )
         config.llm = LLMSettings.from_dict(merged_llm)
     if patch.ui:
         config.ui.update({k: v for k, v in patch.ui.items() if v is not None})
@@ -120,7 +141,13 @@ def test_llm(body: LLMTestBody, state: AppState = Depends(get_state)) -> dict[st
     """
     config = state.config()
     merged = config.llm.to_dict()
-    merged.update({k: v for k, v in body.model_dump().items() if v})
+    merged.update(
+        {
+            k: v
+            for k, v in body.model_dump().items()
+            if v and not _is_masked_secret(k, v)
+        }
+    )
     candidate = LLMSettings.from_dict(merged)
     try:
         client = candidate.client()

@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/zhihang64/studydash/main/config.schema.json",
+  "title": "StudyDash Configuration",
+  "description": "studydash 本机配置文件结构（含平台会话 Cookie、网络参数、大模型/题库设置与界面偏好）",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "default": 2
+    },
+    "keep_raw": {
+      "type": "boolean",
+      "default": true,
+      "description": "是否保留 probe 探测的原始响应到 data/raw/"
+    },
+    "http": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "timeout": { "type": "number", "minimum": 1, "maximum": 120, "default": 8.0 },
+        "delay": { "type": "number", "minimum": 0, "maximum": 30, "default": 0.4 },
+        "retries": { "type": "integer", "minimum": 0, "maximum": 10, "default": 2 },
+        "fetch_workers": { "type": "integer", "minimum": 1, "maximum": 8, "default": 1 },
+        "user_agent": { "type": "string" }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "alert_days": { "type": "number", "minimum": 0, "maximum": 60, "default": 3.0 },
+        "theme": { "type": "string", "enum": ["auto", "light", "dark"], "default": "auto" },
+        "title": { "type": "string" },
+        "hidden_courses": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "llm": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "base_url": { "type": "string", "default": "" },
+        "api_key": { "type": "string", "default": "" },
+        "model": { "type": "string", "default": "deepseek-chat" },
+        "min_confidence": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.6 },
+        "timeout": { "type": "number", "minimum": 5, "maximum": 300, "default": 60.0 }
+      }
+    },
+    "tiku": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "token": { "type": "string", "default": "" },
+        "api": { "type": "string", "default": "https://tk.enncy.cn/query" },
+        "cover_rate": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.8 }
+      }
+    },
+    "accounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["platform"],
+        "additionalProperties": true,
+        "properties": {
+          "platform": {
+            "type": "string",
+            "enum": ["chaoxing", "icourse163", "educoder", "manual", "demo", "chaoxing_stat", "zhihuishu"]
+          },
+          "label": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true },
+          "cookie": { "type": "string", "default": "" },
+          "options": { "type": "object" }
+        }
+      }
+    }
+  }
+}

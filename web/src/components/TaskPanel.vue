@@ -8,12 +8,12 @@
  *  - 日志自动滚到底，但**用户往上滚了就不再抢**——正在翻旧日志时被拽回底部
  *    是很烦的。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 import type { TaskView } from '@/api/types'
 import { TASK_STATE_LABEL, useTasksStore } from '@/stores/tasks'
 
-defineProps<{ open: boolean }>()
+const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 
 const tasks = useTasksStore()
@@ -22,14 +22,39 @@ const pinned = ref<Record<string, boolean>>({})
 
 const activeCount = computed(() => tasks.active.length)
 
+function onKeydown(event: KeyboardEvent): void {
+  if (props.open && event.key === 'Escape') emit('close')
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) window.addEventListener('keydown', onKeydown)
+    else window.removeEventListener('keydown', onKeydown)
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+})
+
 function stateTone(task: TaskView): string {
-  if (task.state === 'done') return 'ok'
+  if (task.state === 'done') {
+    const tone = tasks.completionTone(task)
+    if (tone === 'warn') return 'warn'
+    if (tone === 'info') return 'neutral'
+    return 'ok'
+  }
   if (task.state === 'failed') return 'danger'
   if (task.state === 'cancelled') return 'neutral'
+  if (task.state === 'queued') return 'warn'
   return 'accent'
 }
 
 function stateText(task: TaskView): string {
+  if (!tasks.isFinished(task) && task.cancel_requested) return '取消中…'
+  if (task.state === 'done' && tasks.completionTone(task) === 'warn') return '部分未通过'
   return TASK_STATE_LABEL[task.state] ?? task.state
 }
 
@@ -63,18 +88,22 @@ function levelClass(level: string): string {
 </script>
 
 <template>
+  <Transition name="fade">
+    <div v-if="open" class="drawer-backdrop" aria-hidden="true" @click="emit('close')" />
+  </Transition>
   <Transition name="drawer">
     <aside
       v-if="open"
       class="drawer"
-      role="complementary"
+      role="dialog"
+      aria-modal="true"
       aria-label="任务进度"
-      @keydown.esc="emit('close')"
     >
       <header class="drawer__head">
         <h2 class="drawer__title">
-          任务
+          任务队列
           <span v-if="activeCount" class="pill pill--accent">{{ activeCount }} 个在跑</span>
+          <span v-if="tasks.queuedCount" class="pill pill--warn">{{ tasks.queuedCount }} 个排队</span>
         </h2>
         <div class="row">
           <button
@@ -98,15 +127,18 @@ function levelClass(level: string): string {
 
         <article v-for="record in tasks.records" :key="record.task.id" class="task card">
           <div class="task__head">
-            <span class="task__name">{{ tasks.label(record.task.kind) }}</span>
+            <span class="task__name truncate" :title="tasks.displayTitle(record.task)">
+              {{ tasks.displayTitle(record.task) }}
+            </span>
             <span class="pill" :class="`pill--${stateTone(record.task)}`">{{ stateText(record.task) }}</span>
             <button
               v-if="!tasks.isFinished(record.task)"
               type="button"
               class="btn btn--ghost btn--sm"
+              :disabled="record.task.cancel_requested"
               @click="tasks.cancel(record.task.id)"
             >
-              取消
+              {{ record.task.cancel_requested ? '取消中…' : record.task.state === 'queued' ? '移出队列' : '取消' }}
             </button>
             <button
               v-else
@@ -119,7 +151,10 @@ function levelClass(level: string): string {
             </button>
           </div>
 
-          <p v-if="record.task.message" class="task__message">{{ record.task.message }}</p>
+          <p v-if="record.task.state === 'done' && tasks.describeResult(record.task)" class="task__summary">
+            {{ tasks.describeResult(record.task) }}
+          </p>
+          <p v-else-if="record.task.message" class="task__message">{{ record.task.message }}</p>
 
           <div
             v-if="!tasks.isFinished(record.task)"
@@ -166,6 +201,13 @@ function levelClass(level: string): string {
 </template>
 
 <style scoped>
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-drawer) - 1);
+  background: var(--overlay);
+}
+
 .drawer {
   position: fixed;
   top: 0;
@@ -221,9 +263,23 @@ function levelClass(level: string): string {
   align-items: center;
 }
 
+.task__head .btn,
+.task__head .pill {
+  flex: none;
+  white-space: nowrap;
+}
+
 .task__name {
   flex: 1 1 auto;
+  min-width: 0;
   font-weight: 600;
+}
+
+.task__summary {
+  margin-top: var(--s-2);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
 }
 
 .task__message {
@@ -330,9 +386,19 @@ function levelClass(level: string): string {
   color: #fca5a5;
 }
 
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity var(--dur-base) var(--ease);
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+
 .drawer-enter-active,
 .drawer-leave-active {
-  transition: transform var(--dur-slow) var(--ease);
+  transition: transform var(--dur-slow) var(--ease-out);
 }
 
 .drawer-enter-from,

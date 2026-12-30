@@ -23,7 +23,7 @@ const groups = computed(() => dash.timelineGroups)
 
 const total = computed(() => groups.value.reduce((sum, g) => sum + g.items.length, 0))
 
-const platforms = computed(() => dash.availablePlatforms)
+const platforms = computed(() => dash.timelinePlatforms)
 
 function toggle(state: string): void {
   collapsed.value = { ...collapsed.value, [state]: !collapsed.value[state] }
@@ -33,13 +33,26 @@ function isOpen(state: string): boolean {
   return !collapsed.value[state]
 }
 
-/** 只有一组时默认全展开，组多了把「已完成」和「无截止」收起来更清爽。 */
-watch(groups, (list) => {
-  list.forEach((group) => {
-    if (collapsed.value[group.state] === undefined) {
-      collapsed.value[group.state] = false
-    }
-  })
+/** 只有一组时默认全展开；有未完成组时默认收起「已完成」和「无截止」，避免刷屏挤掉急事。 */
+watch(
+  groups,
+  (list) => {
+    const hasActionable = list.some((g) => g.state !== 'done' && g.state !== 'none')
+    const next = { ...collapsed.value }
+    list.forEach((group) => {
+      if (next[group.state] === undefined) {
+        next[group.state] = hasActionable && (group.state === 'done' || group.state === 'none')
+      }
+    })
+    collapsed.value = next
+  },
+  { immediate: true },
+)
+
+watch(platforms, (list) => {
+  if (dash.platformFilter && !list.some((p) => p.id === dash.platformFilter)) {
+    dash.platformFilter = ''
+  }
 })
 
 onMounted(() => {

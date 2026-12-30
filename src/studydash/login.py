@@ -131,7 +131,7 @@ def normalize_cookie(text: str) -> str:
     pairs: list[tuple[str, str]] = []
     for line in raw.splitlines():
         line = line.strip()
-        if not line or line.startswith("#") and not line.startswith("#HttpOnly_"):
+        if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
             continue
         if line.startswith("#HttpOnly_"):
             line = line[len("#HttpOnly_"):]
@@ -276,7 +276,9 @@ def from_live(
             except cdp.CdpError as exc:
                 raise LoginError(f"读 Cookie 失败：{exc}") from exc
             hits = _chaoxing_cookies(items)
-            header = browsers.cookie_header(hits, domain="chaoxing.com")
+            header = browsers.cookie_header(
+                hits, domain="i.chaoxing.com", domains=browsers.CHAOXING_DOMAINS
+            )
             if not header:
                 continue
             # 有 _uid 才算真登录上了，否则可能只是登录页写下的临时 Cookie

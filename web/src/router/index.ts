@@ -42,8 +42,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/courses/:platform/:id',
     name: 'course-detail',
-    component: () => import('@/views/CoursesView.vue'),
-    meta: { title: '课程' },
+    component: () => import('@/views/CourseWorkbenchView.vue'),
+    meta: { title: '单课工作台' },
   },
   {
     // 二级页面：从「课程」页进，不占主导航的位置

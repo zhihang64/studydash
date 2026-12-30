@@ -1079,3 +1079,318 @@ def test_plan_limit_counts_only_listed_targets() -> None:
 
     got = [t.object_id for _c, t in writer.plan([course], limit=2)]
     assert got == ["obj-2", "obj-4"]
+
+
+def test_iter_targets_stops_immediately_at_declared_cards_length_and_skips_done_chapters() -> None:
+    """mArg.cards 已声明本节只有 1 张卡片时，读完 page=0 就停，不再多发一次无效 page=1；且只扫有剩余任务点的章节。"""
+    writer = _writer()
+    course = Course(id="111", name="统计学", platform="chaoxing", extra={"class_id": "222"})
+    # 模拟课程页：第1节余量 1，第2节余量 0（已完成），第3节上锁无 id
+    writer.provider._course_page_info = lambda _c: {
+        "done": 5,
+        "total": 6,
+        "pending": 1,
+        "nodes": [
+            {"id": "k1", "name": "1.1 未完", "pending": 1, "available": True},
+            {"id": "k2", "name": "1.2 已完", "pending": 0, "available": True},
+            {"id": "", "name": "1.3 上锁", "pending": 0, "available": False},
+        ],
+    }
+    card_calls: list[tuple[str, int]] = []
+
+    def fake_cards(_c: Course, kid: str, page: int) -> dict[str, Any] | None:
+        card_calls.append((kid, page))
+        return {
+            "defaults": {"reportUrl": REPORT_BASE},
+            "cards": [{"id": 1}],
+            "attachments": [
+                {"type": "read", "job": True, "jobid": "job-r1", "jtoken": "jt-1", "property": {"name": "导读"}},
+                {"type": "read", "job": False, "jobid": "job-r2", "jtoken": "jt-2", "property": {"name": "已读完"}},
+            ],
+        }
+
+    writer._cards = fake_cards
+    todo = writer.plan([course])
+    assert card_calls == [("k1", 0)], "不该扫余量为 0 的 k2、上锁节点，也不该在单卡章节请求 page=1"
+    assert [t.jobid for _c, t in todo] == ["job-r1"]
+
+
+def test_ramp_uses_realistic_isdrag_progression() -> None:
+    """递进上报的三步应按真实播放器的 3（起始）→ 0（播放中）→ 4（播完）发送 isdrag，而非连发三次 4。"""
+    writer = _writer(apply=True)
+    sent: list[str] = []
+    writer.sleep = lambda _s: None
+    replies = iter([{"isPassed": False}, {"isPassed": False}, {"isPassed": True}])
+    writer.http.get_json = lambda *a, **k: {"duration": 300, "dtoken": "DT"}
+    writer.http.get = lambda url, *a, **k: sent.append(url) or FakeResponse(next(replies))
+
+    result = writer.report(_target(), ramp=True)
+    assert result["status"] == "passed"
+    assert [_param(u, "isdrag") for u in sent] == ["3", "0", "4"]
+
+
+def test_paced_resumes_from_existing_play_time_and_scales_by_speed() -> None:
+    """已有 120 秒播放进度的 250 秒视频，按 2.0x 速率续播，不从 0 重头挂机。"""
+    slept: list[float] = []
+    writer = _writer(apply=True, sleep=slept.append, interval=60.0)
+    sent: list[str] = []
+    writer.http.get_json = lambda *a, **k: {"duration": 250, "dtoken": "DT"}
+    writer.http.get = lambda url, *a, **k: sent.append(url) or FakeResponse({"isPassed": True})
+
+    t = _target(play_time_ms=120_000, att_duration=250)
+    result = writer.report(t, paced=True, speed=2.0)
+    assert result["ok"] is True
+    assert [_param(u, "playingTime") for u in sent] == ["120", "179", "239", "250"]
+    assert [_param(u, "isdrag") for u in sent] == ["3", "0", "0", "4"]
+    # 60s / 2.0x = 30s 两段，尾段 10s / 2.0x = 5s
+    assert slept == [30.0, 30.0, 5.0]
+
+
+def test_paced_runs_truly_in_parallel_when_workers_gt_1() -> None:
+    """逐分钟心跳模式放开并发：3 个视频开 3 线程同时挂机，并发度 > 1。"""
+    import threading
+    import time as _time
+
+    writer = _parallel_writer()
+    course = Course(id="111", name="课", platform="chaoxing", extra={"class_id": "222"})
+    targets = [_target(object_id=f"obj-{i}", jobid=f"job-{i}") for i in range(3)]
+    writer.iter_targets = lambda _c: iter(targets)
+
+    in_flight = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def track_sleep(_s: float) -> None:
+        nonlocal in_flight, peak
+        with lock:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        _time.sleep(0.03)
+        with lock:
+            in_flight -= 1
+
+    writer.sleep = track_sleep
+    writer.interval = 0.01
+    rows = writer.run([course], workers=3, paced=True, speed=2.0)
+    assert len(rows) == 3
+    assert all(r["ok"] is True for r in rows)
+    assert peak >= 2, f"期望多视频并发挂机，实际最大并发度仅为 {peak}"
+
+
+def test_smart_mode_falls_back_to_paced_when_ramp_is_unconfirmed() -> None:
+    """智能模式：先 3 步递进快刷；若全部回 isPassed=false，自动降级为真实心跳并最终通过。"""
+    slept: list[float] = []
+    writer = _writer(apply=True, sleep=slept.append, interval=60.0)
+    writer.ramp_delay = 0.0
+    sent: list[str] = []
+    writer.http.get_json = lambda *a, **k: {"duration": 125, "dtoken": "DT"}
+    calls = {"n": 0}
+
+    def fake_get(url: str, *a: Any, **k: Any) -> FakeResponse:
+        sent.append(url)
+        calls["n"] += 1
+        # 前 3 次是 ramp（全被平台时长校验拒认），第 7 次（心跳结尾 isdrag=4）通过
+        passed = calls["n"] >= 7
+        return FakeResponse({"isPassed": passed, "videoTimeLimit": True})
+
+    writer.http.get = fake_get
+    result = writer.report(_target(), smart=True, speed=1.5)
+    assert result["ok"] is True
+    assert result["status"] == "passed"
+    assert "智能降级" in result["reason"]
+    # 3 次 ramp + 4 次 paced (0, 59, 119, 125)
+    assert len(sent) == 7
+    assert slept == [40.0, 40.0, 5.0 / 1.5]
+
+
+def test_op_writeback_auto_unlock_rescans_newly_unlocked_chapters(tmp_path, monkeypatch) -> None:
+    """闯关课：第一轮补完已解锁章节后，auto_unlock 自动重扫并继续推进新解锁的第 2 章。"""
+    from studydash.providers.base import AccountConfig
+    from studydash.store import Config
+    from studydash.web import operations
+    from studydash.web import state as state_mod
+    from studydash.web import tasks as tasks_mod
+
+    app_state = state_mod.AppState.create(home=tmp_path / "ws")
+    cfg = Config(accounts=[AccountConfig(platform="chaoxing", label="大号", cookie="_uid=1; _d=2")])
+    app_state.save_config(cfg)
+
+    course = Course(id="101", name="闯关课", platform="chaoxing", extra={"class_id": "222"})
+    monkeypatch.setattr(operations, "_chaoxing_courses", lambda *a, **k: [course])
+
+    plan_calls = {"n": 0}
+
+    def fake_plan(self, courses, **_kw):
+        plan_calls["n"] += 1
+        if plan_calls["n"] == 1:
+            return [(course, _target(jobid="j1", object_id="o1"))]
+        if plan_calls["n"] == 2:
+            # 第二轮新解锁了 j2（j1 不应重复跑）
+            return [(course, _target(jobid="j1", object_id="o1")), (course, _target(jobid="j2", object_id="o2"))]
+        return []
+
+    monkeypatch.setattr("studydash.writeback.ChaoxingVideoWriter.plan", fake_plan)
+    monkeypatch.setattr("studydash.writeback.ChaoxingVideoWriter.mission_counts", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "studydash.writeback.ChaoxingVideoWriter.report",
+        lambda self, target, **_kw: {"label": target.label, "jobid": target.jobid, "ok": True, "status": "passed", "requests": 1},
+    )
+
+    mgr = tasks_mod.TaskManager()
+    task = mgr.create("writeback", {"course_id": "101"}, None)
+    rep = tasks_mod.Reporter(mgr, task)
+    res = operations.op_writeback(
+        app_state,
+        rep,
+        {"course_id": "101", "apply": True, "mode": "smart", "speed": 1.5, "workers": 2, "auto_unlock": True},
+    )
+    assert res["counts"]["done"] == 2
+    assert [r["jobid"] for r in res["targets"]] == ["j1", "j2"]
+
+
+def test_plan_checks_cancellation_and_supports_targeted_knowledge_ids() -> None:
+    """回归：清点超大课章节时必须响应取消信号，且指定 knowledge_ids 只扫目标章节不盲扫全课。"""
+    cancelled = {"flag": False}
+
+    def check() -> None:
+        if cancelled["flag"]:
+            raise RuntimeError("cancelled")
+
+    writer = _writer(apply=False)
+    writer._cancel_cb = check
+    course = Course(id="999", name="大课", platform="chaoxing", extra={"class_id": "222"})
+    writer.chapters = lambda _c: [(f"k{i}", f"第{i}章") for i in range(1, 21)]
+    scanned: list[str] = []
+
+    def fake_cards(_c: Course, kid: str, page: int) -> dict[str, Any] | None:
+        if page > 0:
+            return None
+        scanned.append(kid)
+        return {
+            "defaults": {"reportUrl": REPORT_BASE},
+            "cards": [{"id": 1}],
+            "attachments": [
+                {"type": "read", "job": True, "jobid": f"job-{kid}", "jtoken": "jt", "property": {"name": kid}}
+            ],
+        }
+
+    writer._cards = fake_cards
+
+    # 1. 指定 knowledge_ids=["k7"] 时只扫 k7 一章，不扫其它 19 章
+    todo = writer.plan([course], job_ids=["job-k7"], knowledge_ids=["k7"])
+    assert scanned == ["k7"]
+    assert [t.jobid for _c, t in todo] == ["job-k7"]
+
+    # 2. 清点途中触发取消，立刻中断而不是继续扫完 20 章
+    scanned.clear()
+
+    def cancel_on_second(_c: Course, kid: str, page: int) -> dict[str, Any] | None:
+        if page > 0:
+            return None
+        scanned.append(kid)
+        if len(scanned) >= 2:
+            cancelled["flag"] = True
+        return {"defaults": {"reportUrl": REPORT_BASE}, "cards": [{"id": 1}], "attachments": []}
+
+    writer._cards = cancel_on_second
+    with pytest.raises(RuntimeError, match="cancelled"):
+        writer.plan([course], scan_workers=1)
+    assert len(scanned) == 2
+
+
+def test_course_capture_detection_and_accurate_failure_logging() -> None:
+    """仅 chapterCapture/silentFaceCapture=1 才判定为课程级人脸抓拍，且 isPassed=false 绝不能打印绿色 ✓。"""
+    # 1. chapterCapture=0 但 startCapture=1/playingCapture=1（超星默认子项）不应误报 course_capture
+    w0 = _writer(apply=False)
+    course = Course(id="100001", name="测试课程", platform="chaoxing", extra={"class_id": "222"})
+    w0.chapters = lambda _c: [("k0", "普通章")]
+    w0._cards = lambda _c, _k, page: (
+        {
+            "defaults": {
+                "reportUrl": REPORT_BASE,
+                "chapterCapture": 0,
+                "startCapture": 1,
+                "playingCapture": 1,
+            },
+            "cards": [{"id": 1}],
+            "attachments": [
+                {
+                    "type": "video",
+                    "job": True,
+                    "jobid": "job-norm",
+                    "objectId": "obj-norm",
+                    "otherInfo": "nodeId_k0",
+                    "attDuration": 425,
+                    "attDurationEnc": "enc425",
+                    "property": {"name": "普通视频.mp4"},
+                }
+            ],
+        }
+        if page == 0
+        else None
+    )
+    norm_targets = list(w0.iter_targets(course))
+    assert len(norm_targets) == 1
+    assert norm_targets[0].course_capture is False
+    assert norm_targets[0].att_duration_enc == "enc425"
+    assert w0.last_capture_flags == ()
+
+    # 2. chapterCapture=1 时应准确识别为课程级人脸抓拍，且上报携带 attDurationEnc 等 2026 字段
+    writer = _writer(apply=True)
+    writer.chapters = lambda _c: [("k1", "第一章")]
+    writer._cards = lambda _c, _k, page: (
+        {
+            "defaults": {
+                "reportUrl": REPORT_BASE,
+                "chapterCapture": 1,
+                "startCapture": 1,
+                "playingCapture": 1,
+                "reportTimeInterval": 60,
+            },
+            "cards": [{"id": 1}],
+            "attachments": [
+                {
+                    "type": "video",
+                    "job": True,
+                    "jobid": "job-cap",
+                    "objectId": "obj-cap",
+                    "otherInfo": "nodeId_k1",
+                    "attDuration": 125,
+                    "attDurationEnc": "abc123enc",
+                    "property": {"name": "测试视频.mp4"},
+                }
+            ],
+        }
+        if page == 0
+        else None
+    )
+
+    targets = list(writer.iter_targets(course))
+    assert len(targets) == 1
+    assert targets[0].course_capture is True
+    assert set(targets[0].capture_flags) == {"chapterCapture", "startCapture", "playingCapture"}
+    assert set(writer.last_capture_flags) == {"chapterCapture", "startCapture", "playingCapture"}
+
+    slept: list[float] = []
+    sent_urls: list[str] = []
+    ok_msgs: list[str] = []
+    warn_msgs: list[str] = []
+    writer.sleep = slept.append
+    writer.log.ok = ok_msgs.append  # type: ignore[method-assign]
+    writer.log.warn = warn_msgs.append  # type: ignore[method-assign]
+    writer.http.get_json = lambda *a, **k: {"duration": 125, "dtoken": "DT"}
+    writer.http.get = lambda url, *a, **k: sent_urls.append(url) or FakeResponse({"isPassed": False})
+
+    res = writer.report(targets[0], paced=True, speed=1.0)
+    assert res["ok"] is False
+    assert "人脸抓拍" in res["reason"]
+    assert ok_msgs == [], "isPassed=false 时绝不能输出 ok 绿勾日志"
+    assert any("isPassed=false" in m for m in warn_msgs)
+    # 默认 interval=61.0 对 60s 步长，保证 1.0x 下每段休眠 61.0s，尾段 5s+1s=6.0s
+    assert slept == [61.0, 61.0, 6.0]
+    # 校验 2026 线上播放器必带参数已随请求发出
+    assert sent_urls
+    assert _param(sent_urls[-1], "attDuration") == "125"
+    assert _param(sent_urls[-1], "attDurationEnc") == "abc123enc"
+    assert _param(sent_urls[-1], "courseEngineInfo") == "false"
+    assert "&videoFaceCaptureEnc=&" in sent_urls[-1]

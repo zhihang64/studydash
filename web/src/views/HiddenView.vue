@@ -10,6 +10,7 @@ import { RouterLink } from 'vue-router'
 
 import type { HiddenCourseView } from '@/api/types'
 import EmptyState from '@/components/EmptyState.vue'
+import PageSkeleton from '@/components/PageSkeleton.vue'
 import PlatformChip from '@/components/PlatformChip.vue'
 import { toast } from '@/composables/useToast'
 import { useDashboardStore } from '@/stores/dashboard'
@@ -48,8 +49,15 @@ onMounted(() => {
       <RouterLink class="btn btn--ghost btn--sm" to="/courses">返回课程</RouterLink>
     </header>
 
+    <PageSkeleton
+      v-if="dash.loading && !dash.payload"
+      :kpis="0"
+      :rows="3"
+      label="正在读取已隐藏课程"
+    />
+
     <EmptyState
-      v-if="!dash.hiddenCount"
+      v-else-if="!dash.hiddenCount"
       icon="◌"
       title="还没有隐藏任何课程"
       body="想给结课的、或者不想再看到的课程腾位置，就在「课程」页点课程卡上的「隐藏」。"

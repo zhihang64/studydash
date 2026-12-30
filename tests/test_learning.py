@@ -91,6 +91,13 @@ def test_parse_setlog_url_returns_empty_when_missing() -> None:
     assert parse_setlog_url("<html><body>没有计次脚本</body></html>") == ""
 
 
+def test_parse_setlog_url_accepts_protocol_relative_src() -> None:
+    """部分超星节点返回 //fystat-ans.chaoxing.com/log/setlog... 协议相对地址，解析时要补齐 https:。"""
+    rel = "//fystat-ans.chaoxing.com/log/setlog?courseid=1&encode=abc"
+    html = f'<script type="text/javascript" src="{rel}"></script>'
+    assert parse_setlog_url(html) == "https:" + rel
+
+
 # --------------------------------------------------------------------------- #
 # 单次访问
 # --------------------------------------------------------------------------- #

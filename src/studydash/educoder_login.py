@@ -46,7 +46,7 @@ def check(cookie: str, *, timeout: float = 10.0, log=None) -> Session:
         )
     except OSError as exc:
         return Session(cookie=cookie, source="", ok=False, message=f"连不上头歌：{exc}")
-    except Exception as exc:                            # noqa: BLE001 - 自检不该炸
+    except Exception as exc:
         return Session(cookie=cookie, source="", ok=False, message=f"检查头歌会话失败：{exc}")
 
     if not isinstance(payload, dict):
@@ -127,7 +127,9 @@ def from_live(
                 for cookie in _cdp_cookies(items)
                 if _is_educoder_host(cookie.domain)
             ]
-            header = browsers.cookie_header(hits, domain="www.educoder.net")
+            header = browsers.cookie_header(
+                hits, domain="www.educoder.net", domains=DOMAINS
+            )
             if not header or header == checked:
                 continue
             checked = header

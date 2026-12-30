@@ -18,21 +18,24 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
 import re
 import struct
 import unicodedata
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 __all__ = [
     "BITMAP",
     "FontDecodeError",
+    "clear_cache",
     "decode_text",
     "extract_font_base64",
     "font_table_loaded",
     "glyph_bitmap",
+    "page_decoder",
 ]
 
 _GLYPH_PATH = Path(__file__).resolve().parent / "data" / "glyph_bits.bin"
@@ -557,12 +560,84 @@ def _unradical(text: str) -> str:
     return "".join(out)
 
 
+_FONT_CACHE: dict[bytes, dict[int, str]] = {}
+_LAST_HTML_CACHE: tuple[int, int, dict[int, str]] | None = None
+
+
+def clear_cache() -> None:
+    """清空页面内联字体的解码缓存（供单测统计解析次数用）。"""
+    global _LAST_HTML_CACHE
+    _FONT_CACHE.clear()
+    _LAST_HTML_CACHE = None
+
+
+def _full_font_mapping(font_bytes: bytes) -> dict[int, str]:
+    """对内联子集字体的全部混淆码位一次性做光栅化与整页全局双射消歧，并按字体指纹缓存。"""
+    digest = hashlib.sha1(font_bytes).digest()
+    cached = _FONT_CACHE.get(digest)
+    if cached is not None:
+        return cached
+
+    tables = _tables(font_bytes)
+    if "glyf" not in tables or "loca" not in tables or "head" not in tables:
+        raise FontDecodeError("字体缺 glyf/loca/head 表")
+    head_off, _ = tables["head"]
+    loca_format = struct.unpack_from(">h", font_bytes, head_off + 50)[0]
+    tables["_loca_short"] = (1 if loca_format == 0 else 0)  # type: ignore[assignment]
+    cmap = _cmap_lookup(font_bytes, tables)
+
+    wanted: dict[int, int] = {}
+    for code, gid in cmap.items():
+        if code < 0x80 or not gid:
+            continue
+        bm = _glyph_bitmap(font_bytes, tables, gid)
+        if bm:
+            wanted[code] = bm
+
+    if not wanted:
+        mapping: dict[int, str] = {}
+    else:
+        ref_codes, ref_bits = _load_glyphs()
+        ranked = {code: _rank(bm, ref_codes, ref_bits) for code, bm in wanted.items()}
+        mapping = _bijection(ranked)
+
+    if len(_FONT_CACHE) >= 16:
+        _FONT_CACHE.pop(next(iter(_FONT_CACHE)))
+    _FONT_CACHE[digest] = mapping
+    return mapping
+
+
+def page_decoder(html: str) -> Callable[[str], str]:
+    """为整张测验页构造一次性的解码函数；页面未开字体加密时退化为恒等函数。"""
+    if not html or "cxSecretStyle" not in html:
+        return lambda text: text
+    try:
+        font_bytes = extract_font_base64(html)
+        mapping = _full_font_mapping(font_bytes)
+    except FontDecodeError:
+        return lambda text: text
+
+    def _apply_map(text: str) -> str:
+        if not text:
+            return ""
+        out = [mapping.get(ord(ch), ch) for ch in text]
+        return _unradical("".join(out))
+
+    return _apply_map
+
+
 def decode_text(html: str, text: str) -> str:
     """用页面内联字体把 ``text`` 里的加密字还原（解不开的字符原样保留）。"""
+    global _LAST_HTML_CACHE
     if not html or not text:
         return text
-    font_bytes = extract_font_base64(html)
-    mapping = _decoder_table(font_bytes, {ord(ch) for ch in text})
+    cache_state = _LAST_HTML_CACHE
+    if cache_state is not None and cache_state[0] == id(html) and cache_state[1] == len(html):
+        mapping = cache_state[2]
+    else:
+        font_bytes = extract_font_base64(html)
+        mapping = _full_font_mapping(font_bytes)
+        _LAST_HTML_CACHE = (id(html), len(html), mapping)
     out: list[str] = []
     for ch in text:
         out.append(mapping.get(ord(ch), ch))
