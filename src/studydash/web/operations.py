@@ -1077,6 +1077,7 @@ def op_learning(state: AppState, rep: Reporter, options: Mapping[str, Any]) -> d
         log=_task_log(rep),
         apply=apply,
         sleep=_sleep,
+        check_cancelled=rep.check_cancelled,
     )
 
     rep.progress(0.2, "清点章节")

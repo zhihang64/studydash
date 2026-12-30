@@ -62,6 +62,32 @@ _BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+#: 注入到每个独立浏览器上下文的防切屏脚本：保证多路并发挂机时页面始终处于可见态，
+#: 避免超星 ``switchwindow`` 监听到失焦或隐藏后把正在播放的视频强制暂停或重置回 0 秒。
+_KEEP_VISIBLE_JS = """
+(() => {
+  try {
+    Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+    Object.defineProperty(document, 'webkitHidden', { get: () => false, configurable: true });
+    Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+    const origDocAdd = Document.prototype.addEventListener;
+    Document.prototype.addEventListener = function(type, listener, options) {
+      if (type === 'visibilitychange' || type === 'webkitvisibilitychange') return;
+      return origDocAdd.call(this, type, listener, options);
+    };
+    const origWinAdd = Window.prototype.addEventListener;
+    Window.prototype.addEventListener = function(type, listener, options) {
+      if (type === 'blur' || type === 'visibilitychange') return;
+      return origWinAdd.call(this, type, listener, options);
+    };
+  } catch (e) {}
+})();
+"""
+
+#: 视频流无任何前进时的恢复与熔断阈值（秒）。
+STALL_RELOAD_SECONDS = 35.0
+STALL_FAIL_SECONDS = 95.0
+
 
 def is_playwright_available() -> bool:
     """检查当前 Python 环境是否安装了 playwright。"""
@@ -104,23 +130,28 @@ def _extract_study_enc(html: str) -> tuple[str, str]:
 
 @dataclass
 class _PlaySlot:
-    """单个正在播放中的浏览器标签页状态。"""
+    """单个正在播放中的独立浏览器上下文状态。"""
 
     index: int
     course: Course
     target: VideoTarget
+    context: Any
     page: Any
+    study_url: str = ""
     card_frame: Any = None
     video_frame: Any = None
     iframe_el: Any = None
     started_at: float = field(default_factory=time.monotonic)
+    last_advance_at: float = field(default_factory=time.monotonic)
     last_log_at: float = 0.0
     ended_at: float | None = None
+    reloaded: bool = False
     passed: bool = False
     blocked: str = ""
     requests: int = 0
     last_resp: dict[str, Any] = field(default_factory=dict)
     last_pos: float = 0.0
+    max_pos: float = 0.0
     duration: float = 0.0
     done: bool = False
     ok: bool | None = False
@@ -312,13 +343,31 @@ class ChaoxingBrowserPlayer:
             page.wait_for_timeout(500)
         return None, None, None, False
 
-    def _open_slot(self, ctx: Any, index: int, course: Course, target: VideoTarget) -> _PlaySlot:
+    def _open_slot(
+        self,
+        browser: Any,
+        cookies: list[dict[str, Any]],
+        index: int,
+        course: Course,
+        target: VideoTarget,
+    ) -> _PlaySlot:
+        # 每个并发任务使用独立的 BrowserContext（独立窗口 + 独立 localStorage/BroadcastChannel），
+        # 彻底杜绝多开标签页互相抢焦点、触发 visibilitychange/blur 把另一路播放重置回 0 秒。
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 840},
+            user_agent=_BROWSER_UA,
+        )
+        ctx.add_init_script(_KEEP_VISIBLE_JS)
+        ctx.add_cookies(cookies)
         page = ctx.new_page()
+        study_url = self._study_url(course, target)
         slot = _PlaySlot(
             index=index,
             course=course,
             target=target,
+            context=ctx,
             page=page,
+            study_url=study_url,
             duration=float(target.att_duration or 0),
         )
 
@@ -342,7 +391,6 @@ class ChaoxingBrowserPlayer:
 
         page.on("response", _on_response)
 
-        study_url = self._study_url(course, target)
         self.log.info(f"  [浏览器] 打开章节：{target.label}")
         try:
             page.goto(study_url, wait_until="domcontentloaded", timeout=25000)
@@ -378,8 +426,29 @@ class ChaoxingBrowserPlayer:
         slot.card_frame = card_fr
         slot.video_frame = video_fr
         slot.iframe_el = iframe_el
+        slot.last_advance_at = time.monotonic()
         self._kick_playback(slot, first=True)
         return slot
+
+    def _reload_slot(self, slot: _PlaySlot) -> None:
+        """视频流长时间卡死在 0 秒或中途停滞时，原页刷新一次重新拉流续播。"""
+        slot.reloaded = True
+        self.log.debug(
+            f"  [浏览器] {slot.target.label}: 连续 {int(STALL_RELOAD_SECONDS)} 秒无进度，自动刷新页面续播…"
+        )
+        try:
+            slot.page.goto(slot.study_url, wait_until="domcontentloaded", timeout=25000)
+            card_fr, video_fr, iframe_el, already = self._find_target_video(slot.page, slot.target)
+            if already:
+                slot.passed = True
+                return
+            if video_fr is not None:
+                slot.card_frame = card_fr
+                slot.video_frame = video_fr
+                slot.iframe_el = iframe_el
+                self._kick_playback(slot, first=True)
+        except Exception as exc:
+            self.log.debug(f"  [浏览器] {slot.target.label}: 自动刷新重试失败：{exc}")
 
     def _kick_playback(self, slot: _PlaySlot, *, first: bool = False) -> None:
         vfr = slot.video_frame
@@ -514,6 +583,10 @@ class ChaoxingBrowserPlayer:
         dur = float(state.get("duration") or slot.duration or slot.target.att_duration or 0.0)
         if dur > 0:
             slot.duration = dur
+        if cur > slot.last_pos + 0.4 or cur > slot.max_pos + 0.4:
+            slot.last_advance_at = now_t
+        if cur > slot.max_pos:
+            slot.max_pos = cur
         slot.last_pos = cur
         paused = bool(state.get("paused"))
         ended = bool(state.get("ended"))
@@ -527,6 +600,22 @@ class ChaoxingBrowserPlayer:
             self.log.debug(
                 f"  [浏览器] {slot.target.label}: {int(cur)}/{int(dur)}s ({rate:g}x)"
             )
+
+        # 5. 卡死检测：连续 35 秒无进度自动刷新续播一次；连续 95 秒仍无进度快速熔断释放槽位
+        stalled_for = now_t - slot.last_advance_at
+        if not ended and not popup and slot.ended_at is None:
+            if stalled_for >= STALL_RELOAD_SECONDS and not slot.reloaded:
+                self._reload_slot(slot)
+                return
+            if stalled_for >= STALL_FAIL_SECONDS:
+                slot.done = True
+                slot.ok = False
+                slot.status = "failed"
+                slot.reason = (
+                    f"视频流连续 {int(stalled_for)} 秒无进度（停在 {int(cur)}/{int(dur)}s），"
+                    "已自动跳过；可稍后单独重试或调小并发数"
+                )
+                return
 
         # 5. 播完后宽限 15 秒等最后一条 isdrag=4 心跳返回 isPassed
         if ended or (dur > 0 and cur >= dur - 0.8):
@@ -606,29 +695,80 @@ class ChaoxingBrowserPlayer:
         results: list[dict[str, Any] | None] = [None] * len(todo)
         done_count = 0
 
+        # 预处理：整门课自动入队时，提前跳过已满进度未过的死态节点与无头模式下的章节级人脸抓拍
+        live_queue: list[tuple[int, Course, VideoTarget]] = []
+        for idx, (course, target) in enumerate(todo):
+            self._check_cancelled()
+            if (
+                not self.force
+                and target.att_duration > 0
+                and target.play_time_ms >= target.att_duration * 1000
+                and not target.passed
+            ):
+                reason = (
+                    f"平台记的播放位置已满（{target.play_time_ms // 1000}/{target.att_duration} 秒）"
+                    "但未判通过（平台死态），自动跳过以免卡住队列"
+                )
+                self.log.warn(f"  {target.label}: {reason}")
+                results[idx] = {
+                    "label": target.label,
+                    "jobid": target.jobid,
+                    "object_id": target.object_id,
+                    "kind": target.kind,
+                    "applied": True,
+                    "ok": False,
+                    "status": "stuck",
+                    "reason": reason,
+                    "requests": 0,
+                }
+                done_count += 1
+                if on_step is not None:
+                    on_step(done_count, len(todo), target)
+                continue
+            if not self.force and self.headless and target.course_capture:
+                reason = (
+                    "该课程开启了章节人脸抓拍（chapterCapture=1），后台静默模式自动跳过；"
+                    "可取消勾选「后台静默」后手动完成验证"
+                )
+                self.log.warn(f"  {target.label}: {reason}")
+                results[idx] = {
+                    "label": target.label,
+                    "jobid": target.jobid,
+                    "object_id": target.object_id,
+                    "kind": target.kind,
+                    "applied": True,
+                    "ok": None,
+                    "status": "skipped",
+                    "reason": reason,
+                    "requests": 0,
+                }
+                done_count += 1
+                if on_step is not None:
+                    on_step(done_count, len(todo), target)
+                continue
+            live_queue.append((idx, course, target))
+
+        if not live_queue:
+            return [r for r in results if r is not None]
+
         with sync_playwright() as p:
             browser, channel = self._launch_browser(p)
             mode_txt = "后台静默" if self.headless else "可见窗口"
             self.log.info(
-                f"已启动本机 {channel}（{mode_txt} · {self.speed:g}x · 最多 {max_tabs} 个标签并发播放）"
+                f"已启动本机 {channel}（{mode_txt} · {self.speed:g}x · 最多 {max_tabs} 路独立窗口并发播放）"
             )
+            active: list[_PlaySlot] = []
             try:
-                ctx = browser.new_context(
-                    viewport={"width": 1280, "height": 840},
-                    user_agent=_BROWSER_UA,
-                )
-                ctx.add_cookies(cookies)
                 pending_idx = 0
-                active: list[_PlaySlot] = []
 
-                while pending_idx < len(todo) or active:
+                while pending_idx < len(live_queue) or active:
                     self._check_cancelled()
 
-                    # 补满并发标签页
-                    while pending_idx < len(todo) and len(active) < max_tabs:
+                    # 补满并发窗口（每个任务独立 BrowserContext，互不抢焦点）
+                    while pending_idx < len(live_queue) and len(active) < max_tabs:
                         self._check_cancelled()
-                        course, target = todo[pending_idx]
-                        slot = self._open_slot(ctx, pending_idx, course, target)
+                        orig_idx, course, target = live_queue[pending_idx]
+                        slot = self._open_slot(browser, cookies, orig_idx, course, target)
                         pending_idx += 1
                         if slot.done:
                             results[slot.index] = slot.to_result()
@@ -638,7 +778,7 @@ class ChaoxingBrowserPlayer:
                             else:
                                 self.log.warn(f"  {target.label}: {slot.reason}")
                             with contextlib.suppress(Exception):
-                                slot.page.close()
+                                slot.context.close()
                             if on_step is not None:
                                 on_step(done_count, len(todo), target)
                         else:
@@ -647,7 +787,7 @@ class ChaoxingBrowserPlayer:
                     if not active:
                         break
 
-                    # 轮询所有正在播放的标签页（每轮 0.5 秒，取消即时响应）
+                    # 轮询所有正在播放的窗口（每轮 0.5 秒，取消即时响应）
                     still_active: list[_PlaySlot] = []
                     for slot in active:
                         self._check_cancelled()
@@ -660,17 +800,20 @@ class ChaoxingBrowserPlayer:
                             else:
                                 self.log.warn(f"  {slot.target.label}: {slot.reason}")
                             with contextlib.suppress(Exception):
-                                slot.page.close()
+                                slot.context.close()
                             if on_step is not None:
                                 on_step(done_count, len(todo), slot.target)
                         else:
                             still_active.append(slot)
                     active = still_active
                     if active:
-                        # 让 Playwright 事件循环处理网络回调并等待 0.5s
+                        # 让 Playwright 事件循环处理所有上下文的网络回调并等待 0.5s
                         with contextlib.suppress(Exception):
                             active[0].page.wait_for_timeout(500)
             finally:
+                for slot in active:
+                    with contextlib.suppress(Exception):
+                        slot.context.close()
                 with contextlib.suppress(Exception):
                     browser.close()
 

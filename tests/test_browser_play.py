@@ -122,3 +122,37 @@ def test_op_writeback_browser_mode_splits_media_and_non_media(tmp_path: Path, mo
 def test_browser_play_respects_readonly_module_guard() -> None:
     """browser_play.py 不得引入 urllib.request / requests / http.client，保持 assert_readonly 干净。"""
     assert assert_readonly() == []
+
+
+def test_browser_player_stall_watchdog_fails_fast_after_reload() -> None:
+    """视频流长时间卡在 0 秒时应先刷新一次，仍无进度则在阈值后快速熔断而非死等整段视频时长。"""
+    import time as _time
+
+    from studydash.browser_play import STALL_FAIL_SECONDS, _PlaySlot
+
+    acc = AccountConfig(platform="chaoxing", label="默认", cookie="_uid=1; fid=2")
+    course = Course(id="100001", name="测试课程", platform="chaoxing")
+    player = ChaoxingBrowserPlayer(acc, HttpSettings(delay=0.0), apply=True, speed=1.0)
+
+    class DummyFrame:
+        def evaluate(self, script: str, *_a: Any) -> Any:
+            if "currentTime" in script:
+                return {"currentTime": 0, "duration": 1300, "paused": False, "ended": False, "playbackRate": 1}
+            return ""
+
+    slot = _PlaySlot(
+        index=0,
+        course=course,
+        target=_target(att_duration=1300),
+        context=object(),
+        page=DummyFrame(),
+        video_frame=DummyFrame(),
+        duration=1300.0,
+        reloaded=True,
+    )
+    slot.last_advance_at = _time.monotonic() - (STALL_FAIL_SECONDS + 2.0)
+    player._poll_slot(slot)
+    assert slot.done is True
+    assert slot.ok is False
+    assert slot.status == "failed"
+    assert "无进度" in slot.reason

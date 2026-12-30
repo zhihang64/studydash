@@ -422,3 +422,27 @@ def test_preview_course_targets_chunked_concurrent_scan_merges_cache(tmp_path, m
     assert p3["scanned_chapters"] == 5
     assert p3["has_more"] is False
     assert [i["jobid"] for i in p3["items"]] == ["job-k1", "job-k2", "job-k3", "job-k4", "job-k5"]
+
+
+def test_refresh_single_course_invokes_real_providers_build(tmp_path):
+    """回归：refresh_single_course 走真实的 providers.build（不猴补丁 build），防止传错 raw_dir 等参数。"""
+    from studydash.services.sync import refresh_single_course
+    from studydash.store import Config, Workspace
+
+    ws = Workspace(tmp_path / "ws")
+    cfg = Config(accounts=[AccountConfig(platform="demo", label="演示", enabled=True)])
+    # 先取一门 demo 课程 id
+    from studydash.providers import build as real_build
+
+    demo_courses = real_build(cfg.accounts[0], settings=cfg.http).fetch()
+    assert demo_courses
+    target_id = str(demo_courses[0].id)
+
+    course_view, payload = refresh_single_course(ws, cfg, platform="demo", course_id=target_id)
+    assert str(course_view["id"]) == target_id
+    assert any(str(c["id"]) == target_id for c in payload["courses"])
+
+    # 第二次调用覆盖已有 progress.json（验证 merge_course_into_payload 路径不抛异常）
+    course_view2, payload2 = refresh_single_course(ws, cfg, platform="demo", course_id=target_id)
+    assert str(course_view2["id"]) == target_id
+    assert len(payload2["courses"]) == len(payload["courses"])

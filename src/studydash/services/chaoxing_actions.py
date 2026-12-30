@@ -222,11 +222,19 @@ def preview_course_quizzes(
     solve: bool = False,
     engine: str = "auto",
     job_ids: Sequence[str] | None = None,
+    max_chapters: int = 30,
     log: Log | None = None,
 ) -> dict[str, Any]:
     """扫描单门超星课的待做章节测验，并可选执行**只读试答预览**（零提交）。"""
     log = log or Log(quiet=True)
-    courses = load_chaoxing_courses(account, cfg.http, course_id=course_id, log=log)
+    scan_http = HttpSettings(
+        timeout=cfg.http.timeout,
+        delay=min(cfg.http.delay, 0.12),
+        retries=cfg.http.retries,
+        user_agent=cfg.http.user_agent,
+        fetch_workers=max(4, min(6, cfg.http.fetch_workers or 4)),
+    )
+    courses = load_chaoxing_courses(account, scan_http, course_id=course_id, log=log)
     if not courses:
         raise LookupError(f"超星课表里找不到课程 {course_id}")
     course = courses[0]
@@ -243,7 +251,7 @@ def preview_course_quizzes(
     )
     runner = QuizRunner(
         account,
-        cfg.http,
+        scan_http,
         tiku=answerer,
         cover_rate=cfg.tiku.cover_rate,
         apply=False,
@@ -252,7 +260,15 @@ def preview_course_quizzes(
 
     wanted_jobs = {str(j).strip() for j in (job_ids or []) if str(j).strip()}
     quizzes: list[dict[str, Any]] = []
-    for target in runner.iter_targets(course):
+    try:
+        q_iter = runner.iter_targets(
+            course,
+            max_chapters=max(0, int(max_chapters)),
+            scan_workers=scan_http.fetch_workers,
+        )
+    except TypeError:
+        q_iter = runner.iter_targets(course)
+    for target in q_iter:
         if wanted_jobs and target.jobid not in wanted_jobs:
             continue
         entry: dict[str, Any] = {

@@ -23,8 +23,10 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -240,13 +242,55 @@ def _options_of(
     return out
 
 
+def _pick_quiz_form(root: Node) -> Node:
+    """挑出真正的交卷表单（排除 ``questionErrorForm*`` 题目纠错小表单）。"""
+    forms = root.findall("form")
+    for form in forms:
+        fid = str(form.attrs.get("id") or "").lower()
+        action = str(form.attrs.get("action") or "").lower()
+        if fid == "form1" or "addstudentwork" in action:
+            return form
+    for form in forms:
+        fid = str(form.attrs.get("id") or "").lower()
+        action = str(form.attrs.get("action") or "").lower()
+        if "questionerror" in fid or "questionerror" in action:
+            continue
+        return form
+    return root
+
+
+def _is_readonly_result_page(html: str, page: QuizPage) -> bool:
+    """判定拉回来的测验页是否为已交卷的只读结果页。
+
+    2026 版超星只读结果页依然保留 ``div.singleQuesId``，但移除了交卷 ``form1``（只剩
+    ``questionErrorForm``）且带有 ``newAnswerBx`` / ``我的答案``。不能只看 ``not page.questions``。
+    """
+    has_submit_fields = bool(
+        page.fields.get("workRelationId")
+        or page.fields.get("enc_work")
+        or page.fields.get("workId")
+    )
+    if has_submit_fields:
+        return False
+    if 'class="newAnswerBx"' in html or 'class="myAnswerBx"' in html:
+        return True
+    return any(marker in html for marker in _READONLY_MARKERS)
+
+
 def parse_page(html: str) -> QuizPage:
     """解析测验页：隐藏表单字段 + 全部题目（题干与选项都已按整页全局双射解密）。"""
     decode = cxfont.page_decoder(html)
     root = parse(html)
     page = QuizPage()
-    form = root.find("form") or root
+    form = _pick_quiz_form(root)
     for input_tag in form.findall("input"):
+        # 若退回到 root，跳过题目纠错表单里的隐藏域
+        if form is root and any(
+            "questionerror" in str(anc.attrs.get("id") or "").lower()
+            for anc in input_tag.ancestors()
+            if anc.tag == "form"
+        ):
+            continue
         name = str(input_tag.attrs.get("name") or "").strip()
         if not name or "answer" in name.lower():
             continue
@@ -420,6 +464,8 @@ class QuizRunner:
         self.sleep = sleep
         self._cancel_cb = check_cancelled
         self.user_id = ""
+        self._owner_thread = threading.get_ident()
+        self._thread_local = threading.local()
         self.http = HttpClient(
             cookie=account.cookie,
             timeout=self.settings.timeout,
@@ -434,6 +480,23 @@ class QuizRunner:
         #: 每题查询之间歇多久。题库有频率限制，留 1 秒余地；大模型接口没这毛病，
         #: 慢的是它自己，再 sleep 纯属白等。
         self.query_delay = 0.0 if callable(getattr(tiku, "ask", None)) else 1.0
+
+    def _client(self) -> HttpClient:
+        if threading.get_ident() == self._owner_thread:
+            return self.http
+        cli = getattr(self._thread_local, "http", None)
+        if cli is None:
+            cli = HttpClient(
+                cookie=self.account.cookie,
+                timeout=self.settings.timeout,
+                delay=self.settings.delay,
+                user_agent=self.settings.user_agent,
+                retries=self.settings.retries,
+                logger=self._debug,
+                query_endpoints=(EP_SUBMIT,),
+            )
+            self._thread_local.http = cli
+        return cli
 
     # -- 小工具 ------------------------------------------------------------- #
 
@@ -472,7 +535,7 @@ class QuizRunner:
             cpi=course.extra.get("cpi", ""),
         )
         _assert_prefix(url, READ_URL_PREFIXES, "知识卡页")
-        html = self.http.get_text(url, note=f"卡片页 {knowledge_id}#{page}")
+        html = self._client().get_text(url, note=f"卡片页 {knowledge_id}#{page}")
         if not html:
             return None
         raw = extract_marg(html)
@@ -488,67 +551,62 @@ class QuizRunner:
         if self._cancel_cb is not None:
             self._cancel_cb()
 
-    def iter_targets(
+    def _scan_quiz_chapter(
         self,
         course: Course,
-        *,
-        knowledge_ids: Sequence[str] | None = None,
-    ) -> Iterator[QuizTarget]:
-        """列出这门课待做的章节测验（只读，不发任何写请求；默认自动跳过已完成测验）。"""
-        self._check_cancelled()
-        clazz_id = str(course.extra.get("class_id", ""))
-        cpi = str(course.extra.get("cpi", ""))
-        wanted_kids = {str(k).strip() for k in (knowledge_ids or []) if str(k).strip()}
-        for knowledge_id, chapter_name in self.chapters(course):
-            kid_str = str(knowledge_id).strip()
-            if not kid_str:
-                continue
-            if wanted_kids and kid_str not in wanted_kids:
-                continue
+        kid_str: str,
+        chapter_name: str,
+        clazz_id: str,
+        cpi: str,
+    ) -> list[QuizTarget]:
+        out: list[QuizTarget] = []
+        seen_jobs: set[str] = set()
+        cur_clazz = clazz_id
+        cur_cpi = cpi
+        for page in range(self.max_pages):
             self._check_cancelled()
-            seen_jobs: set[str] = set()
-            for page in range(self.max_pages):
-                self._check_cancelled()
-                data = self._cards(course, kid_str, page)
-                if data is None:
-                    break
-                raw_cards = data.get("cards")
-                declared_pages = (
-                    len(raw_cards) if isinstance(raw_cards, list) and raw_cards else None
+            data = self._cards(course, kid_str, page)
+            if data is None:
+                break
+            raw_cards = data.get("cards")
+            declared_pages = (
+                len(raw_cards) if isinstance(raw_cards, list) and raw_cards else None
+            )
+            defaults = data.get("defaults")
+            if not isinstance(defaults, dict):
+                defaults = {}
+            cur_clazz = str(defaults.get("clazzId") or cur_clazz)
+            cur_cpi = str(defaults.get("cpi") or cur_cpi)
+            ktoken = str(defaults.get("ktoken") or "")
+            kid = str(defaults.get("knowledgeid") or kid_str)
+            had_work = False
+            new_on_page = 0
+            for node in _walk_cards(data):
+                if str(node.get("type") or "").lower() != "workid":
+                    continue
+                jobid = str(node.get("jobid") or node.get("jobId") or "")
+                if not jobid:
+                    continue
+                had_work = True
+                if jobid in seen_jobs:
+                    continue
+                seen_jobs.add(jobid)
+                new_on_page += 1
+                passed = (
+                    bool(node.get("isPassed"))
+                    or ("job" in node and not node.get("job"))
+                    or ("aid" in node and not node.get("job"))
+                    or str(node.get("isSubmitted") or "").lower() in ("true", "1")
                 )
-                defaults = data.get("defaults")
-                if not isinstance(defaults, dict):
-                    defaults = {}
-                clazz_id = str(defaults.get("clazzId") or clazz_id)
-                cpi = str(defaults.get("cpi") or cpi)
-                ktoken = str(defaults.get("ktoken") or "")
-                kid = str(defaults.get("knowledgeid") or knowledge_id)
-                had_work = False
-                new_on_page = 0
-                for node in _walk_cards(data):
-                    if str(node.get("type") or "").lower() != "workid":
-                        continue
-                    jobid = str(node.get("jobid") or node.get("jobId") or "")
-                    if not jobid:
-                        continue
-                    had_work = True
-                    if jobid in seen_jobs:
-                        continue
-                    seen_jobs.add(jobid)
-                    new_on_page += 1
-                    passed = (
-                        bool(node.get("isPassed"))
-                        or ("job" in node and not node.get("job"))
-                        or str(node.get("isSubmitted") or "").lower() in ("true", "1")
-                    )
-                    if passed and not self.force:
-                        continue
-                    prop = node.get("property") if isinstance(node.get("property"), dict) else {}
-                    yield QuizTarget(
+                if passed and not self.force:
+                    continue
+                prop = node.get("property") if isinstance(node.get("property"), dict) else {}
+                out.append(
+                    QuizTarget(
                         course_id=str(course.id),
                         course_name=course.name,
-                        clazz_id=clazz_id,
-                        cpi=cpi,
+                        clazz_id=cur_clazz,
+                        cpi=cur_cpi,
                         knowledge_id=kid,
                         ktoken=ktoken,
                         jobid=jobid,
@@ -556,10 +614,67 @@ class QuizRunner:
                         chapter=chapter_name,
                         title=str(prop.get("title") or prop.get("name") or ""),
                     )
-                if declared_pages is not None and page + 1 >= declared_pages:
-                    break
-                if page > 0 and declared_pages is None and had_work and new_on_page == 0:
-                    break
+                )
+            if declared_pages is not None and page + 1 >= declared_pages:
+                break
+            if page > 0 and declared_pages is None and had_work and new_on_page == 0:
+                break
+        return out
+
+    def iter_targets(
+        self,
+        course: Course,
+        *,
+        knowledge_ids: Sequence[str] | None = None,
+        max_chapters: int = 0,
+        scan_workers: int = 1,
+    ) -> Iterator[QuizTarget]:
+        """列出这门课待做的章节测验（只读，不发任何写请求；默认自动跳过已完成测验）。"""
+        self._check_cancelled()
+        clazz_id = str(course.extra.get("class_id", ""))
+        cpi = str(course.extra.get("cpi", ""))
+        wanted_kids = {str(k).strip() for k in (knowledge_ids or []) if str(k).strip()}
+        batch = [
+            (str(kid).strip(), name)
+            for kid, name in self.chapters(course)
+            if str(kid).strip() and (not wanted_kids or str(kid).strip() in wanted_kids)
+        ]
+        if max_chapters > 0:
+            batch = batch[: int(max_chapters)]
+        if not batch:
+            return
+
+        workers = max(1, min(6, int(scan_workers)))
+        if workers <= 1 or len(batch) <= 1:
+            for kid_str, chapter_name in batch:
+                self._check_cancelled()
+                yield from self._scan_quiz_chapter(course, kid_str, chapter_name, clazz_id, cpi)
+            return
+
+        slots: list[list[QuizTarget]] = [[] for _ in batch]
+        err_lock = threading.Lock()
+        first_err: list[BaseException] = []
+
+        def _work(idx: int, kid_str: str, chapter_name: str) -> None:
+            with err_lock:
+                if first_err:
+                    return
+            try:
+                self._check_cancelled()
+                slots[idx] = self._scan_quiz_chapter(course, kid_str, chapter_name, clazz_id, cpi)
+            except BaseException as exc:
+                with err_lock:
+                    if not first_err:
+                        first_err.append(exc)
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="studydash-qscan") as pool:
+            futs = [pool.submit(_work, i, k, n) for i, (k, n) in enumerate(batch)]
+            for fut in futs:
+                fut.result()
+        self._check_cancelled()
+        for chunk in slots:
+            yield from chunk
 
     def plan(
         self,
@@ -643,17 +758,17 @@ class QuizRunner:
                 "questions": [],
             }
         page = parse_page(html)
+        if _is_readonly_result_page(html, page):
+            return {
+                "status": "skipped",
+                "reason": "该测验已提交过（只读结果页）",
+                "total": 0,
+                "answered": 0,
+                "coverage": 0.0,
+                "would_submit": False,
+                "questions": [],
+            }
         if not page.questions:
-            if any(marker in html for marker in _READONLY_MARKERS):
-                return {
-                    "status": "skipped",
-                    "reason": "该测验已提交过（只读结果页）",
-                    "total": 0,
-                    "answered": 0,
-                    "coverage": 0.0,
-                    "would_submit": False,
-                    "questions": [],
-                }
             return {
                 "status": "failed",
                 "reason": "页面上没有解析到题目",
@@ -752,13 +867,13 @@ class QuizRunner:
             result["reason"] = "平台说「教师未创建完成该测验」，跳过"
             return result
         page = parse_page(html)
+        if _is_readonly_result_page(html, page):
+            result["ok"] = None
+            result["status"] = "skipped"
+            result["reason"] = "该测验已提交过（只读结果页），跳过"
+            return result
         result["total"] = len(page.questions)
         if not page.questions:
-            if any(marker in html for marker in _READONLY_MARKERS):
-                result["ok"] = None
-                result["status"] = "skipped"
-                result["reason"] = "该测验已提交过（只读结果页），跳过"
-                return result
             result["ok"] = False
             result["status"] = "failed"
             result["reason"] = "页面上没有解析到题目（页面结构变了或权限受限）"

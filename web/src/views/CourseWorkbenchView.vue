@@ -87,7 +87,22 @@ const groupedTargets = computed(() => {
   return Array.from(map.entries()).map(([chapter, items]) => ({ chapter, items }))
 })
 
-const selectableTargets = computed(() => filteredTargets.value.filter((i) => i.selectable))
+function isItemSelectable(item: TargetPreviewItem): boolean {
+  if (item.selectable) return true
+  // 未开启课程级 chapterCapture 时，已有播放记录的视频也会带 videoFaceCaptureEnc；
+  // 真实浏览器模式可直接从断点续播补完，不必锁死成不可选。
+  if (
+    wbMode.value === 'browser' &&
+    !targetsData.value?.course_capture?.enabled &&
+    item.status === 'face_capture' &&
+    (item.duration <= 0 || item.play_time_s < item.duration)
+  ) {
+    return true
+  }
+  return false
+}
+
+const selectableTargets = computed(() => filteredTargets.value.filter(isItemSelectable))
 
 async function loadTargets(force = false): Promise<void> {
   if (!isChaoxing.value || !courseId.value) return
@@ -102,7 +117,7 @@ async function loadTargets(force = false): Promise<void> {
       chapter_offset: 0,
     })
     targetsData.value = res
-    selectedJobIds.value = res.items.filter((i) => i.selectable).map((i) => i.jobid)
+    selectedJobIds.value = res.items.filter(isItemSelectable).map((i) => i.jobid)
   } catch (err) {
     targetsError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -126,7 +141,7 @@ async function loadMoreTargets(): Promise<void> {
     targetsData.value = res
     // 保留用户原有勾选状态，并自动勾选本批新扫出的可上报项
     res.items.forEach((item) => {
-      if (!prevIds.has(item.jobid) && item.selectable) prevSelected.add(item.jobid)
+      if (!prevIds.has(item.jobid) && isItemSelectable(item)) prevSelected.add(item.jobid)
     })
     selectedJobIds.value = Array.from(prevSelected)
   } catch (err) {
@@ -175,7 +190,7 @@ function clearSelection(): void {
 
 async function runSelectedWriteback(): Promise<void> {
   const pickedItems = filteredTargets.value.filter(
-    (i) => i.selectable && selectedJobIds.value.includes(i.jobid),
+    (i) => isItemSelectable(i) && selectedJobIds.value.includes(i.jobid),
   )
   const ids = pickedItems.map((i) => i.jobid)
   const knowledgeIds = Array.from(new Set(pickedItems.map((i) => i.knowledge_id).filter(Boolean)))
@@ -209,11 +224,19 @@ async function runSelectedWriteback(): Promise<void> {
   }
 }
 
-function targetStatusPill(status: string): { cls: string; text: string } {
-  if (status === 'pending') return { cls: 'pill--accent', text: '可上报' }
-  if (status === 'passed') return { cls: 'pill--ok', text: '已完成' }
-  if (status === 'face_capture') return { cls: 'pill--warn', text: '人脸抓拍' }
-  if (status === 'stuck') return { cls: 'pill--danger', text: '平台死态' }
+function targetStatusPill(item: TargetPreviewItem): { cls: string; text: string } {
+  if (item.status === 'pending') return { cls: 'pill--accent', text: '可上报' }
+  if (item.status === 'passed') return { cls: 'pill--ok', text: '已完成' }
+  if (item.status === 'face_capture') {
+    if (isItemSelectable(item)) {
+      return {
+        cls: 'pill--accent',
+        text: item.play_time_s > 0 ? `续播 (${formatDuration(item.play_time_s)})` : '浏览器可补',
+      }
+    }
+    return { cls: 'pill--warn', text: '人脸抓拍' }
+  }
+  if (item.status === 'stuck') return { cls: 'pill--danger', text: '平台死态' }
   return { cls: 'pill--neutral', text: '不可上报' }
 }
 
@@ -707,11 +730,11 @@ onMounted(async () => {
                   v-for="item in group.items"
                   :key="item.jobid"
                   class="wb-titem"
-                  :class="{ 'wb-titem--muted': !item.selectable }"
+                  :class="{ 'wb-titem--muted': !isItemSelectable(item) }"
                 >
                   <input
                     type="checkbox"
-                    :disabled="!item.selectable"
+                    :disabled="!isItemSelectable(item)"
                     :checked="selectedJobIds.includes(item.jobid)"
                     :aria-label="`选择 ${item.title}`"
                     @change="toggleJob(item.jobid)"
@@ -721,8 +744,8 @@ onMounted(async () => {
                   <span v-if="item.duration" class="faint mono wb-titem__dur">
                     {{ formatDuration(item.duration) }}
                   </span>
-                  <span class="pill" :class="targetStatusPill(item.status).cls" :title="item.reason">
-                    {{ targetStatusPill(item.status).text }}
+                  <span class="pill" :class="targetStatusPill(item).cls" :title="item.reason">
+                    {{ targetStatusPill(item).text }}
                   </span>
                 </li>
               </ul>

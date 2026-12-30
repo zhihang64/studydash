@@ -76,10 +76,11 @@ def merge_course_into_payload(
     # 1. 替换或追加 courses 中的目标课
     courses_in = [dict(c) for c in (payload.get("courses") or []) if isinstance(c, dict)]
     replaced = False
+    term_id = str(course.extra.get("term_id") or "")
     for idx, item in enumerate(courses_in):
         item_key = course_key(item)
         if item_key == target_key or (
-            not course.term_id
+            not term_id
             and item.get("platform") == course.platform
             and str(item.get("id")) == str(course.id)
         ):
@@ -154,7 +155,6 @@ def refresh_single_course(
     provider = build(
         account,
         settings=cfg.http,
-        raw_dir=workspace.raw_dir if cfg.keep_raw else None,
         log=log,
     )
 

@@ -101,6 +101,7 @@ class LearningCounter:
         apply: bool = False,
         interval: float = HEARTBEAT_WAIT,
         sleep: Callable[[float], None] = time.sleep,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> None:
         self.account = account
         self.settings = settings or HttpSettings()
@@ -108,6 +109,7 @@ class LearningCounter:
         self.apply = bool(apply)
         self.interval = max(0.0, float(interval))
         self.sleep = sleep
+        self._cancel_cb = check_cancelled
         self.http = HttpClient(
             cookie=account.cookie,
             timeout=self.settings.timeout,
@@ -130,9 +132,14 @@ class LearningCounter:
         if self.log is not None:
             self.log.warn(message)
 
+    def _check_cancelled(self) -> None:
+        if self._cancel_cb is not None:
+            self._cancel_cb()
+
     # -- 采集 --------------------------------------------------------------- #
 
     def chapters(self, course: Course) -> list[tuple[str, str]]:
+        self._check_cancelled()
         try:
             return self.provider._chapters_of(course)
         except (HttpError, ProviderError) as exc:
@@ -140,9 +147,11 @@ class LearningCounter:
             return []
 
     def iter_targets(self, course: Course) -> Iterator[VisitTarget]:
+        self._check_cancelled()
         clazz_id = str(course.extra.get("class_id", ""))
         cpi = str(course.extra.get("cpi", ""))
         for chapter_id, chapter_name in self.chapters(course):
+            self._check_cancelled()
             chapter_id = str(chapter_id)
             if not chapter_id.isdigit():
                 continue
@@ -169,6 +178,7 @@ class LearningCounter:
 
     def visit(self, target: VisitTarget) -> dict[str, Any]:
         """刷一次。返回一行结果（结构同其他写回模块）。"""
+        self._check_cancelled()
         result: dict[str, Any] = {
             "label": target.label,
             "course_id": target.course_id,

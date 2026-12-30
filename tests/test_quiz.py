@@ -453,3 +453,49 @@ def test_submit_data_splits_multi_blank_completion_answers() -> None:
     assert data["tiankongsize333"] == "2"
     assert data["answerEditor3331"] == "太湖石"
     assert data["answerEditor3332"] == "灵璧石"
+
+
+def test_2026_readonly_result_page_with_single_ques_id_and_error_form_is_skipped() -> None:
+    """回归：2026 版已交卷结果页仍含 singleQuesId 与 questionErrorForm1，必须识别为已提交跳过而非误答空表单。"""
+    runner = _runner(apply=True)
+    html_2026_submitted = """
+    <html><body>
+      <form action="http://fanyapbl.fy.chaoxing.com/questionError/addQuestion" method="post" id="questionErrorForm1">
+        <input type="hidden" name="questionId" value="101">
+      </form>
+      <div class="TiMu newTiMu ans-cc singleQuesId" data="101">
+        <div class="Zy_TItle"><span>【判断题】</span><p>测试题干</p></div>
+        <div class="newAnswerBx"><div class="myAnswerBx"><span>我的答案：</span><div>对</div></div></div>
+      </div>
+    </body></html>
+    """
+    runner.http = FakeHttp(html_2026_submitted)
+    preview = runner.preview_solve(_target())
+    assert preview["status"] == "skipped"
+    res = runner.solve(_target())
+    assert res["status"] == "skipped"
+    assert res["ok"] is None
+
+
+def test_iter_targets_skips_real_attachments_with_aid_and_missing_job_flag(monkeypatch) -> None:
+    """回归：真实卡片附件带 aid 但省略了 job=True 时表示已完成，不应重复当作待做测验列出。"""
+    runner = _runner(apply=False)
+    monkeypatch.setattr(runner, "chapters", lambda _c: [("k1", "第一章")])
+    monkeypatch.setattr(
+        runner,
+        "_cards",
+        lambda _c, _k, page: (
+            {
+                "defaults": {"clazzId": "2", "cpi": "3", "ktoken": "kt", "knowledgeid": "k1"},
+                "cards": [{"id": 1}],
+                "attachments": [
+                    {"aid": 1001, "type": "workid", "jobid": "work-done", "enc": "e1", "property": {"title": "已交测验"}},
+                    {"aid": 1002, "type": "workid", "job": True, "jobid": "work-todo", "enc": "e2", "property": {"title": "待做测验"}},
+                ],
+            }
+            if page == 0
+            else None
+        ),
+    )
+    got = list(runner.iter_targets(_course(), scan_workers=2))
+    assert [t.jobid for t in got] == ["work-todo"]

@@ -236,9 +236,9 @@ def test_write_prefixes_only_contain_chaoxing_write_endpoints():
     assert WRITE_URL_PREFIXES == (
         "https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/",
         "https://mooc1.chaoxing.com/multimedia/log/a/",
-        "https://mooc1-2.chaoxing.com/ananas/job?",
-        "https://mooc1-2.chaoxing.com/ananas/job/readv2?",
-        "https://mooc1-2.chaoxing.com/ananas/job/document?",
+        "https://mooc1.chaoxing.com/mooc-ans/job/book?",
+        "https://mooc1.chaoxing.com/mooc-ans/job/readv2?",
+        "https://mooc1.chaoxing.com/mooc-ans/job/document?",
         "https://zhibo.chaoxing.com/saveTimePc?",
     )
     for prefix in WRITE_URL_PREFIXES:
@@ -246,7 +246,7 @@ def test_write_prefixes_only_contain_chaoxing_write_endpoints():
         host = prefix.split("/")[2]
         assert host.endswith(".chaoxing.com"), prefix
         # 只许落在「上报观看进度」或「任务点完成」这两类路径上。
-        assert ("multimedia/log/a/" in prefix) or ("/ananas/job" in prefix) or (
+        assert ("multimedia/log/a/" in prefix) or ("/mooc-ans/job/" in prefix) or (
             "saveTimePc" in prefix
         ), prefix
 
@@ -743,9 +743,9 @@ def _job_writer(kind: str, payload: Any = None, text: str = "") -> tuple[Any, Re
 @pytest.mark.parametrize(
     ("kind", "path"),
     [
-        ("read", "/ananas/job/readv2?"),
-        ("document", "/ananas/job/document?"),
-        ("book", "/ananas/job?"),
+        ("read", "/mooc-ans/job/readv2?"),
+        ("document", "/mooc-ans/job/document?"),
+        ("book", "/mooc-ans/job/book?"),
     ],
 )
 def test_report_job_uses_the_kind_endpoint(kind: str, path: str) -> None:
@@ -756,12 +756,14 @@ def test_report_job_uses_the_kind_endpoint(kind: str, path: str) -> None:
 
     assert recorder.calls, "应该真的发了一次请求"
     url, headers = recorder.calls[0]
-    assert url.startswith("https://mooc1-2.chaoxing.com" + path)
+    assert url.startswith("https://mooc1.chaoxing.com" + path)
     assert _param(url, "jobid") == "job-1"
     assert _param(url, "knowledgeid") == "444"
     assert _param(url, "courseid") == "111"
     assert _param(url, "clazzid") == "222"
     assert _param(url, "jtoken") == "JT"
+    assert _param(url, "checkMicroTopic") == "true"
+    assert _param(url, "courseEngineInfo") == "false"
     assert _param(url, "_dc")
     assert headers["X-Requested-With"] == "XMLHttpRequest"
     assert row["kind"] == kind

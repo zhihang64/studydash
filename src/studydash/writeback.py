@@ -71,22 +71,25 @@ EP_CARDS = (
     "&knowledgeid={knowledgeid}&num={num}&ut=s&cpi={cpi}&v=&mooc2=1"
 )
 
-#: 阅读任务点（读+写）。平台把它挂在 ``mooc1-2`` 上，与视频的 ``mooc1`` 不同域。
+#: 阅读任务点（读+写）。2026 线上已统一迁到 ``mooc1.chaoxing.com/mooc-ans/job/*``，旧 ``mooc1-2/ananas/job`` 回 403。
 EP_JOB_READ = (
-    "https://mooc1-2.chaoxing.com/ananas/job/readv2?jobid={jobid}&knowledgeid={knowledgeid}"
-    "&courseid={courseid}&clazzid={clazzid}&jtoken={jtoken}&_dc={ms}"
+    "https://mooc1.chaoxing.com/mooc-ans/job/readv2?jobid={jobid}&knowledgeid={knowledgeid}"
+    "&courseid={courseid}&clazzid={clazzid}&jtoken={jtoken}"
+    "&checkMicroTopic=true&microTopicId=&courseEngineInfo=false&_dc={ms}"
 )
 
-#: 文档任务点。
+#: 文档任务点（对应线上 ``/ananas/ueditor/documentJob.js``）。
 EP_JOB_DOCUMENT = (
-    "https://mooc1-2.chaoxing.com/ananas/job/document?jobid={jobid}&knowledgeid={knowledgeid}"
-    "&courseid={courseid}&clazzid={clazzid}&jtoken={jtoken}&_dc={ms}"
+    "https://mooc1.chaoxing.com/mooc-ans/job/document?jobid={jobid}&knowledgeid={knowledgeid}"
+    "&courseid={courseid}&clazzid={clazzid}&jtoken={jtoken}"
+    "&checkMicroTopic=true&microTopicId=&courseEngineInfo=false&_dc={ms}"
 )
 
-#: 图书任务点——注意没有 ``/document`` 这类后缀，端点就是 ``/ananas/job``。
+#: 图书任务点（对应线上 ``/ananas/modules/innerbook/index.html`` 的 ``/mooc-ans/job/book``）。
 EP_JOB = (
-    "https://mooc1-2.chaoxing.com/ananas/job?jobid={jobid}&knowledgeid={knowledgeid}"
-    "&courseid={courseid}&clazzid={clazzid}&jtoken={jtoken}&_dc={ms}"
+    "https://mooc1.chaoxing.com/mooc-ans/job/book?jobid={jobid}&knowledgeid={knowledgeid}"
+    "&courseid={courseid}&clazzid={clazzid}&jtoken={jtoken}"
+    "&checkMicroTopic=true&microTopicId=&courseEngineInfo=false&_dc={ms}"
 )
 
 #: 直播任务点。走 zhibo 子域，回的是纯文本 ``@success``，不是 JSON。
@@ -112,9 +115,9 @@ KIND_LABEL: dict[str, str] = {
 WRITE_URL_PREFIXES: tuple[str, ...] = (
     "https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/",
     "https://mooc1.chaoxing.com/multimedia/log/a/",
-    "https://mooc1-2.chaoxing.com/ananas/job?",
-    "https://mooc1-2.chaoxing.com/ananas/job/readv2?",
-    "https://mooc1-2.chaoxing.com/ananas/job/document?",
+    "https://mooc1.chaoxing.com/mooc-ans/job/book?",
+    "https://mooc1.chaoxing.com/mooc-ans/job/readv2?",
+    "https://mooc1.chaoxing.com/mooc-ans/job/document?",
     "https://zhibo.chaoxing.com/saveTimePc?",
 )
 
@@ -128,8 +131,8 @@ READ_URL_PREFIXES: tuple[str, ...] = (
 
 REFERER_STATUS = "https://mooc1.chaoxing.com/ananas/modules/video/index.html?v=2022-0329-1945"
 REFERER_REPORT = "https://mooc1-2.chaoxing.com/ananas/modules/video/index.html?v=2023-0512-1953"
-REFERER_PDF = "https://mooc1-2.chaoxing.com/ananas/modules/pdf/index.html?v=2020-1103-1706"
-REFERER_BOOK = "https://mooc1-2.chaoxing.com/ananas/modules/innerbook/index.html?v=2018-0126-1905"
+REFERER_PDF = "https://mooc1.chaoxing.com/ananas/modules/pdf/index.html?v=2020-1103-1706"
+REFERER_BOOK = "https://mooc1.chaoxing.com/ananas/modules/innerbook/index.html?v=2018-0126-1905"
 REFERER_LIVE = "https://mooc1.chaoxing.com/ananas/modules/live/index.html?v=2022-1214-1139"
 
 #: 课程任务点总览页，页面上写着「已完成任务点 X/Y」——这是唯一能证明上报真生效的判据。
@@ -575,8 +578,10 @@ class ChaoxingVideoWriter:
                     continue
                 property_ = node.get("property")
                 prop = property_ if isinstance(property_, dict) else {}
-                passed = bool(node.get("isPassed")) or (
-                    "job" in node and not node.get("job")
+                passed = (
+                    bool(node.get("isPassed"))
+                    or ("job" in node and not node.get("job"))
+                    or ("aid" in node and not node.get("job"))
                 )
                 out.append(
                     VideoTarget(
