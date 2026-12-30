@@ -58,8 +58,8 @@ const limit = ref(0)
 const interval = ref(61.0)
 /** 课程名模糊过滤，空 = 全部。 */
 const course = ref('')
-/** 并发路数。真实浏览器默认 2 标签并发。 */
-const workers = ref(2)
+/** 并发路数。超星同账号同时播多路视频会触发服务端 20 秒互斥踢停，默认 1 最稳。 */
+const workers = ref(1)
 /** 多超星账号时可选具体账号标签，空 = 自动挑首个已启用账号。 */
 const accountLabel = ref('')
 

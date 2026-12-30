@@ -75,7 +75,7 @@ async function enqueueBatch(kind: 'writeback' | 'quiz' | 'learning'): Promise<vo
             apply: true,
             mode: 'browser',
             speed: 1,
-            workers: 2,
+            workers: 1,
             headless: true,
             auto_unlock: true,
           }

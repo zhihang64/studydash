@@ -64,7 +64,7 @@ const kindFilter = ref('all')
 const selectedJobIds = ref<string[]>([])
 const wbMode = ref<'browser' | 'paced' | 'smart' | 'ramp'>('browser')
 const wbSpeed = ref(1)
-const wbWorkers = ref(2)
+const wbWorkers = ref(1)
 const wbHeadless = ref(true)
 const wbAutoUnlock = ref(true)
 
@@ -653,10 +653,10 @@ onMounted(async () => {
                   <option :value="2">2.0x</option>
                 </select>
               </label>
-              <label class="wb-inline" title="同时播放/推进的任务点数量（真实浏览器支持 1~6 个标签并发播放，推荐 2~4）">
+              <label class="wb-inline" title="超星服务端对同账号同时播多路视频有 20 秒互斥踢停，真实浏览器模式强烈推荐选 1（单路顺序播放，通过率 100%）">
                 <span class="faint">并发</span>
                 <select v-model.number="wbWorkers" class="select wb-select-xs">
-                  <option :value="1">1</option>
+                  <option :value="1">1（最稳）</option>
                   <option :value="2">2</option>
                   <option :value="4">4</option>
                   <option :value="6">6</option>
